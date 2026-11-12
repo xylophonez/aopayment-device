@@ -1970,7 +1970,9 @@ read_ledger_balance_at(LedgerPath, Recipient, ResolveOpts) ->
                 503,
                 <<"Unable to read local payment ledger balance.">>,
                 Reason
-            )
+            );
+        {failure, Reason} ->
+            ledger_failure_error(Reason)
     end.
 
 read_p4_ledger_balance_at(LedgerPath, Recipient, ResolveOpts) ->
@@ -1991,6 +1993,8 @@ read_p4_ledger_balance_at(LedgerPath, Recipient, ResolveOpts, Attempts) ->
             normalize_balance(Balance);
         {error, Reason} when Reason =:= not_found ->
             {ok, 0};
+        {failure, Reason} ->
+            ledger_failure_error(Reason);
         {error, _Reason} when Attempts > 1 ->
             timer:sleep(?LEDGER_READ_RETRY_MS),
             read_p4_ledger_balance_at(
@@ -2006,6 +2010,15 @@ read_p4_ledger_balance_at(LedgerPath, Recipient, ResolveOpts, Attempts) ->
                 Reason
             )
     end.
+
+%% @doc A ledger computation failure (for example a Lua error) is not
+%% transient, so it is reported at once and never read as a balance.
+ledger_failure_error(Reason) ->
+    payment_import_error(
+        503,
+        <<"Local payment ledger computation failed.">>,
+        Reason
+    ).
 
 ledger_resolve_opts(NodeMsg) ->
     lists:foldl(
@@ -4234,6 +4247,36 @@ payout_slow_mu_does_not_hold_payer_account_lock_test_() ->
             hb_mock_server:stop(Mock),
             exit(Hold, kill)
         end
+    end}.
+
+%% A replayed message makes the native hyper-token ledger fail every later
+%% computation (HyperBEAM scripts/hyper-token.lua:500-506). Ledger reads then
+%% return the device's 503 error instead of crashing on `{failure, _}'.
+ledger_read_failure_is_a_clean_error_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, Payer, _Request, _Charge, Node, Mock} =
+            payout_native_ledger_fixture(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            {ok, Process} = hb_ao:resolve(
+                #{ <<"device">> => <<"node-process@1.0">> },
+                lists:last(binary:split(Ledger, <<"/">>, [global])),
+                Opts
+            ),
+            Notice = prepare_credit_notice(#{
+                <<"ledger">> => hb_util:human_id(hb_message:id(Process, signed, Opts)),
+                <<"token">> => maps:get(<<"ao-payment-token">>, Opts),
+                <<"recipient">> => Payer, <<"sender">> => Payer,
+                <<"quantity">> => 1, <<"message-id">> => <<"replayed-notice">>
+            }, Opts),
+            [{ok, _} = hb_http:post(strip_trailing_slash(Node),
+                <<Ledger/binary, "/schedule">>, Notice, #{}) || _ <- [1, 2]],
+            Failed = <<"Local payment ledger computation failed.">>,
+            ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
+                read_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
+                read_p4_ledger_balance_at(Ledger, Payer, Opts))
+        after hb_mock_server:stop(Mock) end
     end}.
 
 request_scope_signing_uses_registered_node_wallet_test_() ->
