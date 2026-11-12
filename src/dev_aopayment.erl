@@ -310,7 +310,9 @@ apply_reserved_charge(
                 LedgerCharge,
                 PayerBalance,
                 RecipientBalance,
-                ReservationState,
+                with_ledger_slot_before(
+                    LedgerPath, ReservationKey, ReservationState, LedgerOpts
+                ),
                 NodeMsg
             ) of
                 {ok, ChargingState} ->
@@ -375,76 +377,186 @@ reconcile_prepared_charge(
     State,
     NodeMsg
 ) ->
-    LedgerOpts = ledger_resolve_opts(NodeMsg),
-    case read_p4_ledger_balance_at(LedgerPath, Account, LedgerOpts) of
-        {ok, PayerBalance} ->
-            case read_p4_ledger_balance_at(LedgerPath, Recipient, LedgerOpts) of
-                {ok, RecipientBalance} ->
-                    case charge_was_applied(
-                        Account,
-                        Recipient,
-                        Quantity,
-                        PayerBalance,
-                        RecipientBalance,
-                        Reservation,
-                        NodeMsg
-                    ) of
-                        true ->
-                            case consume_reservation(
-                                Account,
-                                ReservationKey,
-                                Quantity,
-                                State,
-                                NodeMsg
-                            ) of
-                                ok ->
-                                    finish_reserved_charge(
-                                        maps:get(ReservationKey, State), Account, ReservationKey,
-                                        {ok, #{
-                                            <<"status">> => <<"already-charged">>,
-                                            <<"quantity">> => Quantity
-                                        }}, NodeMsg
-                                    );
-                                {error, Reason} ->
-                                    payment_import_error(
-                                        500,
-                                        <<"Reconciled charge state could not be committed.">>,
-                                        Reason
-                                    )
-                            end;
-                        false ->
-                            {error, #{
-                                <<"status">> => 503,
-                                <<"body">> =>
-                                    <<"AO payment charge outcome is uncertain; automatic resubmission is disabled.">>,
-                                <<"payer-balance">> => PayerBalance,
-                                <<"recipient-balance">> => RecipientBalance
-                            }}
+    case charge_was_applied(
+        LedgerPath,
+        Account,
+        Recipient,
+        Quantity,
+        Reservation,
+        NodeMsg
+    ) of
+        {ok, _Slot} ->
+            case consume_reservation(
+                Account,
+                ReservationKey,
+                Quantity,
+                State,
+                NodeMsg
+            ) of
+                ok ->
+                    finish_reserved_charge(
+                        maps:get(ReservationKey, State), Account, ReservationKey,
+                        {ok, #{
+                            <<"status">> => <<"already-charged">>,
+                            <<"quantity">> => Quantity
+                        }}, NodeMsg
+                    );
+                {error, Reason} ->
+                    payment_import_error(
+                        500,
+                        <<"Reconciled charge state could not be committed.">>,
+                        Reason
+                    )
+            end;
+        {error, Reason} ->
+            {error, #{
+                <<"status">> => 503,
+                <<"body">> =>
+                    <<"AO payment charge outcome is uncertain; automatic resubmission is disabled.">>,
+                <<"reason">> => format_reason(Reason)
+            }}
+    end.
+
+%% @doc Prove from the ledger's own history that this reservation's exact
+%% signed charge debited the payer. The ledger's scheduler assigned the
+%% persisted charge message one slot, and the process cached its state at
+%% every slot, so only the balance change across that slot belongs to this
+%% charge. Current balances include every other charge and credit, so they
+%% are never evidence. This mirrors verify/3, which proves an AO payment from
+%% the token process's schedule and its per-slot compute result.
+charge_was_applied(LedgerPath, Account, Recipient, Quantity, Reservation, NodeMsg) ->
+    Opts = ledger_resolve_opts(NodeMsg),
+    LedgerCharge = hb_maps:get(<<"ledger-charge">>, Reservation, undefined, NodeMsg),
+    From = hb_maps:get(<<"ledger-slot-before">>, Reservation, -1, NodeMsg) + 1,
+    case {Account =/= Recipient, is_map(LedgerCharge)} of
+        {false, _} ->
+            {error, self_charge_cannot_be_proven};
+        {true, false} ->
+            {error, missing_ledger_charge};
+        {true, true} ->
+            ChargeID = hb_util:human_id(hb_message:id(LedgerCharge, signed, Opts)),
+            case ledger_charge_slot(LedgerPath, ChargeID, From, Opts) of
+                {ok, Slot} ->
+                    case {
+                        ledger_balances_at_slot(LedgerPath, [Account, Recipient], Slot - 1, Opts),
+                        ledger_balances_at_slot(LedgerPath, [Account, Recipient], Slot, Opts)
+                    } of
+                        {{ok, [PayerBefore, RecipientBefore]}, {ok, [PayerAfter, RecipientAfter]}}
+                                when PayerAfter =:= PayerBefore - Quantity,
+                                    RecipientAfter =:= RecipientBefore + Quantity ->
+                            {ok, Slot};
+                        {{ok, _}, {ok, _}} ->
+                            {error, {ledger_charge_not_applied, ChargeID, Slot}};
+                        {{ok, _}, Error} ->
+                            Error;
+                        {Error, _} ->
+                            Error
                     end;
                 Error ->
                     Error
-            end;
-        Error ->
-            Error
+            end
     end.
 
-charge_was_applied(
-    Account,
-    Recipient,
-    Quantity,
-    PayerBalance,
-    RecipientBalance,
-    Reservation,
-    NodeMsg
-) ->
-    BeforePayer = hb_maps:get(<<"payer-balance-before">>, Reservation, undefined, NodeMsg),
-    BeforeRecipient =
-        hb_maps:get(<<"recipient-balance-before">>, Reservation, undefined, NodeMsg),
-    Account =/= Recipient
-        andalso is_integer(BeforePayer)
-        andalso is_integer(BeforeRecipient)
-        andalso PayerBalance =:= BeforePayer - Quantity
-        andalso RecipientBalance >= BeforeRecipient + Quantity.
+%% @doc Find the slot the ledger's scheduler assigned to the charge message,
+%% reading the ledger's schedule forward from `From' one page at a time.
+ledger_charge_slot(LedgerPath, ChargeID, From, Opts) ->
+    LedgerRoute = normalize_route(LedgerPath),
+    SchedulePath =
+        <<LedgerRoute/binary, "/schedule&from=", (hb_util:bin(From))/binary>>,
+    try hb_ao:resolve(#{ <<"path">> => SchedulePath }, Opts) of
+        {ok, Schedule} ->
+            Assignments = hb_ao:get(<<"assignments">>, Schedule, #{}, Opts),
+            Page = lists:sort([
+                {Slot, Key}
+             || Key <- hb_maps:keys(Assignments, Opts),
+                Slot <- [schedule_slot(Key)],
+                Slot =/= undefined
+            ]),
+            case [
+                Slot
+             || {Slot, Key} <- Page,
+                assignment_message_id(hb_ao:get(Key, Assignments, Opts), Opts) =:= ChargeID
+            ] of
+                [Slot | _] ->
+                    {ok, Slot};
+                [] when Page =:= [] ->
+                    {error, {ledger_charge_not_scheduled, ChargeID}};
+                [] ->
+                    {LastSlot, _} = lists:last(Page),
+                    ledger_charge_slot(LedgerPath, ChargeID, LastSlot + 1, Opts)
+            end;
+        {error, Reason} ->
+            {error, {ledger_schedule_unavailable, Reason}}
+    catch
+        Class:CatchReason -> {error, {ledger_schedule_unavailable, {Class, CatchReason}}}
+    end.
+
+schedule_slot(Key) ->
+    try hb_util:int(Key) of
+        Slot when Slot >= 0 -> Slot;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
+assignment_message_id(Assignment, Opts) ->
+    try hb_util:human_id(
+        hb_message:id(hb_ao:get(<<"body">>, Assignment, Opts), signed, Opts)
+    )
+    catch
+        _:_ -> undefined
+    end.
+
+%% @doc Read balances from the state the ledger process cached for one slot.
+ledger_balances_at_slot(LedgerPath, Targets, Slot, Opts) ->
+    LedgerRoute = normalize_route(LedgerPath),
+    StatePath =
+        <<LedgerRoute/binary, "/compute&slot=", (hb_util:bin(Slot))/binary>>,
+    try hb_ao:resolve(#{ <<"path">> => StatePath }, Opts) of
+        {ok, State} when is_map(State) ->
+            Balances = hb_ao:get(<<"balance">>, State, #{}, Opts),
+            lists:foldr(
+                fun(Target, {ok, Acc}) ->
+                        case normalize_balance(hb_ao:get(Target, Balances, 0, Opts)) of
+                            {ok, Balance} -> {ok, [Balance | Acc]};
+                            Error -> Error
+                        end;
+                    (_Target, Error) ->
+                        Error
+                end,
+                {ok, []},
+                Targets
+            );
+        Other ->
+            {error, {ledger_state_unavailable, Slot, Other}}
+    catch
+        Class:Reason -> {error, {ledger_state_unavailable, Slot, {Class, Reason}}}
+    end.
+
+%% @doc Record the ledger's current slot in the reservation before its charge
+%% is pushed: any assignment of that charge is later, which bounds the
+%% schedule search when the charge's outcome must be proven. Best effort:
+%% without it the proof searches from slot 0, as for records made before
+%% this field existed.
+with_ledger_slot_before(LedgerPath, Key, State, Opts) ->
+    LedgerRoute = normalize_route(LedgerPath),
+    try
+        {ok, RawSlot} =
+            hb_ao:resolve(#{ <<"path">> => <<LedgerRoute/binary, "/slot/current">> }, Opts),
+        hb_util:int(RawSlot)
+    of
+        Slot ->
+            State#{ Key => (maps:get(Key, State))#{ <<"ledger-slot-before">> => Slot } }
+    catch
+        Class:Reason ->
+            ?event(warning,
+                {ao_payment_ledger_slot_unavailable,
+                    {ledger, LedgerRoute},
+                    {reason, {Class, Reason}}
+                }
+            ),
+            State
+    end.
 
 prepared_charge_matches(Reservation, Req, Account, Quantity, NodeMsg) ->
     LedgerCharge = hb_maps:get(
@@ -867,16 +979,9 @@ confirm_prepared_charge(Account, Key, Quantity, State, NodeMsg) ->
         true ->
             Ledger = configured_ledger_path(NodeMsg),
             Recipient = maps:get(<<"recipient">>, Entry),
-            Opts = ledger_resolve_opts(NodeMsg),
-            case {read_p4_ledger_balance_at(Ledger, Account, Opts),
-                    read_p4_ledger_balance_at(Ledger, Recipient, Opts)} of
-                {{ok, PayerBalance}, {ok, RecipientBalance}} ->
-                    case charge_was_applied(Account, Recipient, Quantity,
-                            PayerBalance, RecipientBalance, Entry, NodeMsg) of
-                        true -> consume_reservation(Account, Key, Quantity, State, NodeMsg);
-                        false -> {error, ledger_debit_not_confirmed}
-                    end;
-                Error -> {error, Error}
+            case charge_was_applied(Ledger, Account, Recipient, Quantity, Entry, NodeMsg) of
+                {ok, _Slot} -> consume_reservation(Account, Key, Quantity, State, NodeMsg);
+                {error, Reason} -> {error, {ledger_debit_not_confirmed, Reason}}
             end
     end.
 
@@ -3358,18 +3463,20 @@ charging_record_persists_exact_signed_charge_test() ->
     ).
 
 charge_reconciliation_never_assumes_an_unchanged_or_self_balance_test() ->
+    %% Balances alone are never evidence: a self charge leaves no balance
+    %% change to prove, and a charge without its exact signed ledger message
+    %% has nothing to find in the ledger's schedule.
+    Ledger = <<"/~node-process@1.0/no-ledger">>,
     Reservation = #{
         <<"payer-balance-before">> => 20,
         <<"recipient-balance-before">> => 3
     },
-    ?assert(charge_was_applied(
-        <<"payer">>, <<"recipient">>, 7, 13, 10, Reservation, #{}
+    ?assertEqual({error, missing_ledger_charge}, charge_was_applied(
+        Ledger, <<"payer">>, <<"recipient">>, 7, Reservation, #{}
     )),
-    ?assertNot(charge_was_applied(
-        <<"payer">>, <<"recipient">>, 7, 20, 3, Reservation, #{}
-    )),
-    ?assertNot(charge_was_applied(
-        <<"same">>, <<"same">>, 7, 20, 20, Reservation, #{}
+    ?assertEqual({error, self_charge_cannot_be_proven}, charge_was_applied(
+        Ledger, <<"same">>, <<"same">>, 7,
+        Reservation#{ <<"ledger-charge">> => #{ <<"quantity">> => 7 } }, #{}
     )).
 
 same_request_cannot_reuse_active_reservation_test() ->
@@ -3612,6 +3719,34 @@ payout_crash_after_acceptance_keeps_prepared_and_never_resubmits_test() ->
     ?assertEqual(1, atomics:get(Counter, 1)).
 
 payout_native_ledger_fixture(NoDebit) ->
+    {Opts, Payer, PayerWallet, Node, Mock} = payout_native_ledger(NoDebit),
+    {Request, Charge} = payout_native_paid_request(Opts, Payer, PayerWallet, 1),
+    {Opts, Payer, Request, Charge, Node, Mock}.
+
+%% A P4-admitted paid request (reservation of 10) and its node-signed charge.
+payout_native_paid_request(Opts, Payer, PayerWallet, Nonce) ->
+    Request = hb_message:commit(#{ <<"path">> => <<"/paid">>, <<"nonce">> => Nonce },
+        #{ <<"priv-wallet">> => PayerWallet }),
+    {ok, 10} = balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts),
+    Charge = hb_message:commit(#{
+        <<"account">> => Payer, <<"recipient">> => maps:get(<<"p4-recipient">>, Opts),
+        <<"quantity">> => 7, <<"request">> => Request
+    }, Opts),
+    {Request, Charge}.
+
+%% Simulate a crash after the charging intent of `Request' is durable: mark it
+%% as the charge path does, without pushing it to the ledger.
+payout_native_mark_charging(Opts, Payer, Request, Charge) ->
+    Key = request_key(Request, Opts),
+    {ok, _, State0} = reservation_for(Payer, Key, Opts),
+    State = with_ledger_slot_before(configured_ledger_path(Opts), Key, State0, Opts),
+    ?assertMatch(#{ <<"ledger-slot-before">> := _ }, maps:get(Key, State)),
+    LedgerCharge = ledger_charge_request(Charge, Opts),
+    {ok, _} = mark_reservation_charging(Payer, maps:get(<<"p4-recipient">>, Opts), 7,
+        Key, LedgerCharge, 50, 0, State, Opts),
+    {Key, LedgerCharge}.
+
+payout_native_ledger(NoDebit) ->
     Opts0 = payout_test_options(),
     PayerWallet = ar_wallet:new(),
     Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
@@ -3643,14 +3778,7 @@ payout_native_ledger_fixture(NoDebit) ->
             <<"admin">> => maps:get(<<"operator">>, Opts0)
         }}
     }),
-    Opts = hb_http_server:get_opts(),
-    Request = hb_message:commit(#{ <<"path">> => <<"/paid">> }, #{ <<"priv-wallet">> => PayerWallet }),
-    {ok, 10} = balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts),
-    Charge = hb_message:commit(#{
-        <<"account">> => Payer, <<"recipient">> => maps:get(<<"p4-recipient">>, Opts0),
-        <<"quantity">> => 7, <<"request">> => Request
-    }, Opts),
-    {Opts, Payer, Request, Charge, Node, Mock}.
+    {hb_http_server:get_opts(), Payer, PayerWallet, Node, Mock}.
 
 payout_native_first_charge_and_terminal_retry_test_() ->
     {timeout, 60, fun() ->
@@ -3701,6 +3829,61 @@ payout_native_lua_error_without_debit_never_pays_test_() ->
         after hb_mock_server:stop(Mock) end
     end}.
 
+%% Charge A's intent is durable, then the node crashes before A reaches the
+%% ledger. A later charge B of the same price debits once and pays once. The
+%% retry of A must not claim B's debit and pay a second time.
+payout_native_retry_never_claims_another_charges_debit_test_() ->
+    {timeout, 90, fun() ->
+        {Opts, Payer, PayerWallet, _Node, Mock} = payout_native_ledger(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            {RequestA, ChargeA} = payout_native_paid_request(Opts, Payer, PayerWallet, 1),
+            {_RequestB, ChargeB} = payout_native_paid_request(Opts, Payer, PayerWallet, 2),
+            {KeyA, _} = payout_native_mark_charging(Opts, Payer, RequestA, ChargeA),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"submitted">> }}},
+                charge(#{}, ChargeB, Opts)),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            {error, #{ <<"status">> := 503, <<"reason">> := Reason }} =
+                charge(#{}, ChargeA, Opts),
+            ?assertMatch({_, _}, binary:match(Reason, <<"ledger_charge_not_scheduled">>)),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertEqual(1, length(hb_mock_server:get_requests(Mock, payout))),
+            ?assertMatch({terminal, #{ <<"status">> := <<"charging">> }, _},
+                reservation_for(Payer, KeyA, Opts))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A crash between the ledger debit and the `charged' record must still
+%% reconcile after later activity on the payer's account: the retry commits
+%% the charge, releases its hold and pays out once.
+payout_native_crashed_charge_reconciles_after_later_payer_activity_test_() ->
+    {timeout, 90, fun() ->
+        {Opts, Payer, PayerWallet, _Node, Mock} = payout_native_ledger(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            {Request1, Charge1} = payout_native_paid_request(Opts, Payer, PayerWallet, 1),
+            {_Key1, LedgerCharge1} =
+                payout_native_mark_charging(Opts, Payer, Request1, Charge1),
+            {ok, _} = apply_ledger_charge(#{}, Ledger, LedgerCharge1, Opts),
+            {_Request2, Charge2} = payout_native_paid_request(Opts, Payer, PayerWallet, 2),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"submitted">> }}},
+                charge(#{}, Charge2, Opts)),
+            ?assertEqual({ok, 36}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            Retry = charge(#{}, Charge1, Opts),
+            {ok, Reservations} = load_reservations(Payer, Opts),
+            ?assertMatch({{ok, #{ <<"status">> := <<"already-charged">> }}, 0, 2},
+                {Retry, reserved_total(Reservations),
+                    length(hb_mock_server:get_requests(Mock, payout))}),
+            ?assertEqual({ok, 36}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+ledger_slot_record_is_best_effort_test() ->
+    State = #{ <<"request">> => #{ <<"status">> => <<"reserved">> } },
+    ?assertEqual(State, with_ledger_slot_before(
+        <<"/~node-process@1.0/no-ledger">>, <<"request">>, State, #{}
+    )).
+
 request_scope_signing_uses_registered_node_wallet_test_() ->
     {timeout, 30, fun() ->
         Opts0 = payout_test_options(),
@@ -3744,4 +3927,119 @@ credit_notice(ExtraTags) ->
 
 tag(Name, Value) ->
     #{ <<"name">> => Name, <<"value">> => Value }.
+
+
+%% Auto-payout node (payout_test_options: reservation cap 10, operator = node
+%% wallet = deposit address) whose real hyper-token ledger also accepts this
+%% device's AO import Credit-Notices. Payer starts with 50 and holds 10 for
+%% one signed request.
+payout_native_import_fixture() ->
+    Opts0 = payout_test_options(),
+    Token = maps:get(<<"ao-payment-token">>, Opts0),
+    Operator = maps:get(<<"operator">>, Opts0),
+    PayerWallet = ar_wallet:new(),
+    Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
+    Name = <<"payout-import-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    Ledger = <<"/~node-process@1.0/", Name/binary>>,
+    HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+    {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+    {ok, P4Script} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token-p4.lua"])),
+    {ok, MU, Mock} = hb_mock_server:start([
+        {"/", payout, {202, <<"{\"message\":\"Processing DataItem\"}">>}}
+    ]),
+    NodeURL0 = hb_http_server:start_node(Opts0#{
+        <<"port">> => 0,
+        <<"ao-payment-ledger-path">> => Ledger,
+        <<"ao-payment-submit-url">> => MU,
+        <<"ao-payment-settlement-timeout-ms">> => 5000,
+        <<"ao-payment-settlement-poll-ms">> => 50,
+        <<"node-processes">> => #{ Name => #{
+            <<"device">> => <<"process@1.0">>,
+            <<"execution-device">> => <<"lua@5.3a">>,
+            <<"scheduler-device">> => <<"scheduler@1.0">>,
+            <<"module">> => [
+                #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"token.lua">>, <<"body">> => TokenScript },
+                #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"p4.lua">>, <<"body">> => P4Script }
+            ],
+            <<"balance">> => #{ Payer => 50 },
+            <<"admin">> => Operator,
+            <<"token">> => Token
+        }}
+    }),
+    NodeURL = strip_trailing_slash(NodeURL0),
+    Opts1 = (hb_http_server:get_opts())#{ <<"ao-payment-node">> => NodeURL },
+    {ok, LedgerMsg} = hb_ao:resolve(#{ <<"device">> => <<"node-process@1.0">> }, Name, Opts1),
+    LedgerID = hb_util:human_id(hb_message:id(LedgerMsg, signed, Opts1)),
+    Opts = Opts1#{ <<"ao-payment-ledger">> => LedgerID },
+    Request = hb_message:commit(#{ <<"path">> => <<"/paid">> }, #{ <<"priv-wallet">> => PayerWallet }),
+    {ok, 10} = balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts),
+    Charge = hb_message:commit(#{
+        <<"account">> => Payer, <<"recipient">> => maps:get(<<"p4-recipient">>, Opts0),
+        <<"quantity">> => 7, <<"request">> => Request
+    }, Opts),
+    #{ opts => Opts, payer => Payer, request => Request, charge => Charge,
+        mock => Mock, ledger_id => LedgerID, token => Token }.
+
+%% A verified AO deposit by the payer is imported while the payer's paid request
+%% is being charged. ingest/3 takes only the payment lock, so its Credit-Notice
+%% can land between the charge's before-balance read and its confirmation.
+%% The steps below are charge_locked/7's own, in order (reservation_for,
+%% balance reads, mark_reservation_charging, complete_prepared_charge), with
+%% the real ingest path (ingest_verified_payment/3 under the payment lock)
+%% landing in that window. The debit happens; it must be recorded as charged
+%% and the payout sent once.
+payout_native_credit_during_confirm_keeps_charge_test_() ->
+    {timeout, 90, fun() ->
+        F = payout_native_import_fixture(),
+        Opts = maps:get(opts, F),
+        Payer = maps:get(payer, F),
+        Mock = maps:get(mock, F),
+        LedgerPath = configured_ledger_path(Opts),
+        Recipient = maps:get(<<"p4-recipient">>, Opts),
+        try
+            Key = request_key(maps:get(request, F), Opts),
+            {ok, _Hold, State0} = reservation_for(Payer, Key, Opts),
+            {ok, PayerBefore} = read_p4_ledger_balance_at(LedgerPath, Payer, Opts),
+            {ok, RecipientBefore} = read_p4_ledger_balance_at(LedgerPath, Recipient, Opts),
+            LedgerCharge = ledger_charge_request(maps:get(charge, F), Opts),
+            {ok, Charging} = mark_reservation_charging(Payer, Recipient, 7, Key,
+                LedgerCharge, PayerBefore, RecipientBefore, State0, Opts),
+            % The payer's 25-unit AO deposit is imported (as ingest/3 does after verify/3).
+            Payment = #{
+                <<"token">> => maps:get(token, F),
+                <<"message-id">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"ledger">> => maps:get(ledger_id, F),
+                <<"ledger-path">> => normalize_route(LedgerPath),
+                <<"sender">> => Payer, <<"recipient">> => Payer,
+                <<"quantity">> => <<"25">>, <<"notice-reference">> => undefined
+            },
+            PaymentKey = payment_key(Payment),
+            ?assertMatch({ok, #{ <<"status">> := <<"imported">> }},
+                with_payment_lock(PaymentKey,
+                    fun() -> ingest_verified_payment(PaymentKey, Payment, Opts) end)),
+            ?assertEqual({ok, 75}, read_p4_ledger_balance_at(LedgerPath, Payer, Opts)),
+            % The charge continues: ledger push, then confirmation.
+            Result = complete_prepared_charge(#{}, LedgerPath, Payer, 7, Key,
+                LedgerCharge, Charging, Opts),
+            Retry = charge(#{}, maps:get(charge, F), Opts),
+            % p4's public balance query (signed request, no outer target): available credit.
+            {ok, Available} = balance(#{}, #{ <<"request">> => maps:get(request, F) }, Opts),
+            io:format(standard_error,
+                "~ncredit-during-confirm charge=~p~nretry=~p~npayer=~p available=~p payouts=~p reservation-status=~p~n",
+                [Result, Retry,
+                 read_p4_ledger_balance_at(LedgerPath, Payer, Opts), Available,
+                 length(hb_mock_server:get_requests(Mock, payout)),
+                 case reservation_for(Payer, Key, Opts) of
+                     {_, E, _} -> maps:get(<<"status">>, E); O -> O end]),
+            % The debit landed: 50 + 25 - 7.
+            ?assertEqual({ok, 68}, read_p4_ledger_balance_at(LedgerPath, Payer, Opts)),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"submitted">> }}}, Result),
+            ?assertEqual(1, length(hb_mock_server:get_requests(Mock, payout))),
+            ?assertMatch({terminal, #{ <<"status">> := <<"charged">> }, _},
+                reservation_for(Payer, Key, Opts)),
+            % No hold remains once the request is charged.
+            ?assertEqual(68, Available)
+        after hb_mock_server:stop(maps:get(mock, F)) end
+    end}.
+
 -endif.
