@@ -90,7 +90,8 @@ ingest_verified_payment(PaymentKey, Payment, NodeMsg) ->
 %% @doc Submit a real AO transfer from the node wallet to the configured
 %% beneficiary. This is guarded by either a boot-generated secret or a verified
 %% operator-signed request so the route is not an arbitrary signing endpoint
-%% when exposed over HTTP.
+%% when exposed over HTTP. A signed withdrawal is read only from the keys its
+%% commitments cover, and every withdrawal names its own `withdraw-id'.
 withdraw(Base, Req, NodeMsg) ->
     case validate_withdrawal(Base, Req, NodeMsg) of
         {ok, Withdrawal} ->
@@ -1934,7 +1935,7 @@ annotate_last_seen(Error, {error, LastError}) ->
 
 validate_withdrawal(Base, Req, NodeMsg) ->
     case authorize_withdrawal(Base, Req, NodeMsg) of
-        ok -> validate_withdrawal_fields(Base, Req, NodeMsg);
+        {ok, Authorized} -> validate_withdrawal_fields(Base, Authorized, NodeMsg);
         Error -> Error
     end.
 
@@ -1943,20 +1944,34 @@ authorize_withdrawal(Base, Req, NodeMsg) ->
     SuppliedSecret = direct_get(<<"withdraw-secret">>, Req),
     case ExpectedSecret of
         SuppliedSecret when ExpectedSecret =/= undefined ->
-            ok;
+            {ok, Req};
         _ ->
             authorize_withdrawal_signer(Base, Req, NodeMsg)
     end.
 
+%% A signed withdrawal is the part of the request that every commitment covers,
+%% as dev_location:node/3 reads an operator's request: a query or path key, or
+%% any key beside the operator's signature, neither authorises nor shapes it.
 authorize_withdrawal_signer(Base, Req, NodeMsg) ->
     Allowed = withdraw_authorized_signers(Base, NodeMsg),
-    Signers = verified_message_signers(Req, NodeMsg),
+    Committed = committed_withdrawal(Req, NodeMsg),
+    Signers = verified_message_signers(Committed, NodeMsg),
     case [Signer || Signer <- Signers, lists:member(Signer, Allowed)] of
         [_ | _] ->
-            ok;
+            {ok, Committed};
         [] ->
             withdraw_error(403, <<"AO payment withdrawal request is not signed by the operator.">>)
     end.
+
+committed_withdrawal(Req, NodeMsg) when is_map(Req) ->
+    try hb_message:with_only_committed(Req, NodeMsg) of
+        {ok, Committed} -> Committed;
+        _ -> #{}
+    catch
+        _:_ -> #{}
+    end;
+committed_withdrawal(_Req, _NodeMsg) ->
+    #{}.
 
 withdraw_authorized_signers(_Base, NodeMsg) ->
     lists:usort(
@@ -2038,15 +2053,18 @@ validate_withdrawal_fields(Base, Req, NodeMsg) ->
     case {
         request_scope_matches(<<"token">>, TokenDefault, Req),
         Recipient,
-        parse_positive_quantity(Quantity0)
+        parse_positive_quantity(Quantity0),
+        is_binary(WithdrawID) andalso not missing_value(WithdrawID)
     } of
-        {false, _, _} ->
+        {false, _, _, _} ->
             withdraw_error(400, <<"Withdrawal token conflicts with node configuration.">>);
-        {true, undefined, _} ->
+        {true, undefined, _, _} ->
             withdraw_error(400, <<"Missing withdrawal recipient.">>);
-        {true, _, {error, _}} ->
+        {true, _, {error, _}, _} ->
             withdraw_error(400, <<"Invalid withdrawal quantity.">>);
-        {true, _, {ok, Quantity}} ->
+        {true, _, _, false} ->
+            withdraw_error(400, <<"Missing or invalid withdrawal ID.">>);
+        {true, _, {ok, Quantity}, true} ->
             AllowedRecipient = allowed_withdraw_recipient(Base, NodeMsg),
             case AllowedRecipient of
                 undefined ->
@@ -2212,14 +2230,7 @@ normalize_url(URL0) ->
     end.
 
 withdrawal_key(Withdrawal) ->
-    case hb_maps:get(<<"withdraw-id">>, Withdrawal, undefined, #{}) of
-        undefined ->
-            <<(hb_maps:get(<<"token">>, Withdrawal, undefined, #{}))/binary, ":",
-                (hb_maps:get(<<"recipient">>, Withdrawal, undefined, #{}))/binary, ":",
-                (hb_util:bin(hb_maps:get(<<"quantity">>, Withdrawal, undefined, #{})))/binary>>;
-        WithdrawID ->
-            hb_util:bin(WithdrawID)
-    end.
+    hb_util:bin(maps:get(<<"withdraw-id">>, Withdrawal)).
 
 withdraw_error(Status, Body) ->
     {error, #{ <<"status">> => Status, <<"body">> => Body }}.
@@ -2728,17 +2739,19 @@ withdraw_accepts_private_secret_test() ->
             <<"secret">>,
             #{}
         ),
+    Req = #{
+        <<"recipient">> => Recipient,
+        <<"quantity">> => <<"7">>,
+        <<"withdraw-id">> => <<"secret-withdrawal">>,
+        <<"withdraw-secret">> => <<"secret">>
+    },
     ?assertMatch(
-        {ok, #{ <<"quantity">> := 7 }},
-        validate_withdrawal(
-            #{},
-            #{
-                <<"recipient">> => Recipient,
-                <<"quantity">> => <<"7">>,
-                <<"withdraw-secret">> => <<"secret">>
-            },
-            NodeMsg
-        )
+        {ok, #{ <<"quantity">> := 7, <<"withdraw-id">> := <<"secret-withdrawal">> }},
+        validate_withdrawal(#{}, Req, NodeMsg)
+    ),
+    ?assertMatch(
+        {error, #{ <<"status">> := 400 }},
+        validate_withdrawal(#{}, maps:remove(<<"withdraw-id">>, Req), NodeMsg)
     ).
 
 withdraw_rejects_unsigned_request_test() ->
@@ -2860,6 +2873,124 @@ withdraw_rejects_beneficiary_signer_destination_and_token_override_test() ->
             NodeMsg
         )
     ).
+
+withdraw_test_summary({ok, M}) when is_map(M) ->
+    {ok, maps:with([<<"status">>, <<"withdraw-id">>, <<"message-id">>, <<"quantity">>], M)};
+withdraw_test_summary({error, M}) when is_map(M) ->
+    {error, maps:with([<<"status">>, <<"body">>], M)};
+withdraw_test_summary(Other) -> Other.
+
+%% A node whose operator is its own wallet, with a configured beneficiary and a
+%% local MU mock that counts AO Transfer submissions.
+withdraw_test_node() ->
+    {ok, _} = application:ensure_all_started(hackney),
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"withdraw-authority">>),
+    hb_store:start(Store),
+    NodeWallet = ar_wallet:new(),
+    Operator = hb_util:human_id(ar_wallet:to_address(NodeWallet)),
+    Beneficiary = hb_util:encode(crypto:strong_rand_bytes(32)),
+    {ok, MU, Mock} = hb_mock_server:start([
+        {"/", mu, {202, <<"{\"message\":\"Processing DataItem\"}">>}}
+    ]),
+    Node = hb_http_server:start_node(#{
+        store => Store, <<"store">> => Store,
+        priv_wallet => NodeWallet, <<"priv-wallet">> => NodeWallet,
+        <<"port">> => 0,
+        <<"operator">> => Operator,
+        <<"ao-payment-token">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+        <<"ao-payment-withdraw-recipient">> => Beneficiary,
+        <<"ao-payment-submit-url">> => MU
+    }),
+    #{ node => Node, wallet => NodeWallet, beneficiary => Beneficiary, mock => Mock }.
+
+%% One operator signature sends AO at most once over HTTP. A signature that
+%% does not cover a withdraw-id cannot be given one by a query or path key,
+%% and a signed withdraw-id cannot be replaced.
+signed_withdrawal_sends_at_most_once_over_http_test_() ->
+    {timeout, 60, fun() ->
+        F = withdraw_test_node(),
+        Mock = maps:get(mock, F),
+        try
+            Sign = fun(Msg) ->
+                hb_message:commit(Msg, #{ <<"priv-wallet">> => maps:get(wallet, F) })
+            end,
+            Post = fun(Suffix, Msg) ->
+                hb_http:post(maps:get(node, F),
+                    <<"/~ao-payment@1.11/withdraw", Suffix/binary>>, Msg, #{})
+            end,
+            Beneficiary = maps:get(beneficiary, F),
+            NoID = Sign(#{ <<"recipient">> => Beneficiary, <<"quantity">> => 7 }),
+            Unbound = [Post(S, NoID)
+                || S <- [<<>>, <<"?withdraw-id=replay-1">>, <<"&withdraw-id=replay-2">>]],
+            WithID = Sign(#{ <<"recipient">> => Beneficiary, <<"quantity">> => 5,
+                <<"withdraw-id">> => <<"op-1">> }),
+            Bound = [Post(S, WithID)
+                || S <- [<<>>, <<>>, <<"?withdraw-id=replay-3">>, <<"&withdraw-id=replay-4">>]],
+            Sent = hb_mock_server:get_requests(Mock, mu),
+            io:format(standard_error, "~nunbound=~p~nbound=~p~nmu-transfers=~p~n",
+                [[withdraw_test_summary(R) || R <- Unbound],
+                 [withdraw_test_summary(R) || R <- Bound], length(Sent)]),
+            ?assertMatch({ok, #{ <<"status">> := <<"submitted">>,
+                <<"withdraw-id">> := <<"op-1">>, <<"quantity">> := 5 }}, hd(Bound)),
+            ?assertMatch({ok, #{ <<"status">> := <<"already-submitted">> }},
+                lists:nth(2, Bound)),
+            ?assertEqual(1, length(Sent))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% validate_withdrawal/3 takes the withdrawal only from fields the operator's
+%% commitment covers: a missing withdraw-id, or a withdraw-id or quantity
+%% added beside the signature, is refused.
+withdrawal_fields_must_be_operator_committed_test() ->
+    Wallet = ar_wallet:new(),
+    Operator = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    NodeMsg = #{ priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+        <<"operator">> => Operator, <<"p4-recipient">> => Operator },
+    WithID = hb_message:commit(#{ <<"recipient">> => Operator,
+        <<"quantity">> => <<"7">>, <<"withdraw-id">> => <<"op-1">> }, NodeMsg),
+    ?assertMatch({ok, #{ <<"withdraw-id">> := <<"op-1">>, <<"quantity">> := 7 }},
+        validate_withdrawal(#{}, WithID, NodeMsg)),
+    NoID = hb_message:commit(#{ <<"recipient">> => Operator,
+        <<"quantity">> => <<"7">> }, NodeMsg),
+    NoQuantity = hb_message:commit(#{ <<"recipient">> => Operator,
+        <<"withdraw-id">> => <<"op-2">> }, NodeMsg),
+    [?assertMatch({error, #{ <<"status">> := 400 }}, validate_withdrawal(#{}, Msg, NodeMsg))
+     || Msg <- [
+            NoID,
+            NoID#{ <<"withdraw-id">> => <<"attacker-1">> },
+            NoQuantity#{ <<"quantity">> => <<"1000">> }
+        ]],
+    ?assertMatch({error, _},
+        validate_withdrawal(#{}, WithID#{ <<"withdraw-id">> => <<"attacker-2">> }, NodeMsg)).
+
+%% The node signs every import Credit-Notice it schedules onto the ledger with
+%% its own wallet, which is also the operator, and a depositor chooses its
+%% `recipient' through X-HB-Recipient. Such a notice is not a withdrawal.
+node_signed_credit_notice_is_not_withdraw_authority_test_() ->
+    {timeout, 60, fun() ->
+        F = withdraw_test_node(),
+        Mock = maps:get(mock, F),
+        try
+            Opts = hb_http_server:get_opts(),
+            Notice = prepare_credit_notice(#{
+                <<"ledger">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"token">> => maps:get(<<"ao-payment-token">>, Opts),
+                <<"sender">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"recipient">> => maps:get(beneficiary, F),
+                <<"message-id">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"quantity">> => <<"1">>
+            }, Opts),
+            Results = [
+                hb_http:post(maps:get(node, F),
+                    <<"/~ao-payment@1.11/withdraw", Suffix/binary>>, Notice, #{})
+             || Suffix <- [<<>>, <<"?withdraw-id=n1">>, <<"?withdraw-id=n2">>]
+            ],
+            Sent = hb_mock_server:get_requests(Mock, mu),
+            io:format(standard_error, "~ncredit-notice-as-withdraw=~p~nmu-transfers=~p~n",
+                [[withdraw_test_summary(R) || R <- Results], length(Sent)]),
+            ?assertEqual([], Sent)
+        after hb_mock_server:stop(Mock) end
+    end}.
 
 withdrawal_state_serializes_and_persists_single_submission_test() ->
     Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-withdrawals">>),

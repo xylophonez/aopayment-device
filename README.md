@@ -155,8 +155,10 @@ service and no claim of eventual automatic payout across an ambiguous crash.
 `submitted` and `already-submitted` mean MU acceptance, never confirmed AO
 settlement. Verify token debit/credit notices separately for settlement proof.
 
-The manual `withdraw/3` route remains operator/private-secret guarded. Use a
-unique `withdraw-id` for each intended manual transfer.
+The manual `withdraw/3` route remains operator/private-secret guarded. Each
+manual transfer names its own `withdraw-id`; an operator-signed request must
+sign `withdraw-id`, `recipient` and `quantity`, and keys beside its signature
+are ignored.
 
 ## Publish
 

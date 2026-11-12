@@ -22,7 +22,10 @@ beneficiary. The route requires either the boot-generated withdrawal secret or
 a verified signature from the configured operator. A P4 recipient or deposit
 beneficiary is not a withdrawal authority.
 
-The AO token and recipient come from trusted node configuration. The device
+The AO token and recipient come from trusted node configuration. Every request
+names its own `withdraw-id`. A signed request is read only from the keys that
+its commitments cover, which must include `withdraw-id`, `recipient` and
+`quantity`; query, path and other unsigned keys are ignored. The device
 serializes requests by `withdraw-id`, persists the exact signed AO item before
 one submission, and persists the submission result. A matching retry returns
 `already-submitted`; a prepared or uncertain record returns `503` for operator
