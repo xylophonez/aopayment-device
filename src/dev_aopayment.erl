@@ -1990,12 +1990,40 @@ read_ledger_balance(Payment, NodeMsg) ->
             read_ledger_balance_at(LedgerRoute, Recipient, NodeMsg)
     end.
 
+%% @doc Read from the configured ledger. `not_found' from a ledger that
+%% resolves is an account (or balance) it does not hold, read as 0 by the
+%% callers. A ledger path that does not resolve is never read as a balance.
+resolve_ledger_read(LedgerRoute, Path, ResolveOpts) ->
+    case hb_ao:resolve(#{ <<"path">> => Path }, ResolveOpts) of
+        {error, not_found} = NotFound ->
+            case hb_ao:resolve(
+                #{ <<"path">> => <<LedgerRoute/binary, "/now">> },
+                ResolveOpts
+            ) of
+                {ok, _} -> NotFound;
+                {error, not_found} -> {unresolved_ledger, LedgerRoute};
+                Other -> Other
+            end;
+        Result ->
+            Result
+    end.
+
+unresolved_ledger_error(LedgerRoute) ->
+    {error, #{
+        <<"status">> => 500,
+        <<"body">> => <<"The configured AO payment ledger path does not resolve.">>,
+        <<"setting">> => <<"ao-payment-ledger-path">>,
+        <<"ledger-path">> => LedgerRoute
+    }}.
+
 read_ledger_balance_at(LedgerPath, Recipient, ResolveOpts) ->
     LedgerRoute = normalize_route(LedgerPath),
     BalancePath = <<LedgerRoute/binary, "/now/balance/", Recipient/binary>>,
-    case hb_ao:resolve(#{ <<"path">> => BalancePath }, ResolveOpts) of
+    case resolve_ledger_read(LedgerRoute, BalancePath, ResolveOpts) of
         {ok, Balance} ->
             normalize_balance(Balance);
+        {unresolved_ledger, Route} ->
+            unresolved_ledger_error(Route);
         {error, Reason} when Reason =:= not_found ->
             {ok, 0};
         {error, Reason} ->
@@ -2019,11 +2047,13 @@ read_p4_ledger_balance_at(LedgerPath, Recipient, ResolveOpts) ->
 read_p4_ledger_balance_at(LedgerPath, Recipient, ResolveOpts, Attempts) ->
     LedgerRoute = normalize_route(LedgerPath),
     BalancePath = <<LedgerRoute/binary, "/now/balance">>,
-    case hb_ao:resolve(#{ <<"path">> => BalancePath }, ResolveOpts) of
+    case resolve_ledger_read(LedgerRoute, BalancePath, ResolveOpts) of
         {ok, Balances} when is_map(Balances) ->
             normalize_balance(hb_ao:get(Recipient, Balances, 0, ResolveOpts));
         {ok, Balance} ->
             normalize_balance(Balance);
+        {unresolved_ledger, Route} ->
+            unresolved_ledger_error(Route);
         {error, Reason} when Reason =:= not_found ->
             {ok, 0};
         {failure, Reason} ->
@@ -5058,4 +5088,56 @@ payout_native_credit_during_confirm_keeps_charge_test_() ->
         after hb_mock_server:stop(maps:get(mock, F)) end
     end}.
 
+%% A ledger path that does not resolve (the `key~device' form, which this
+%% HyperBEAM reads as a cache reference) is an error naming the setting, never
+%% a balance of 0. The README form reads the funded balance, and an account
+%% the ledger does not hold still reads 0.
+unresolved_ledger_path_is_an_error_not_zero_test_() ->
+    {timeout, 90, fun() ->
+        Opts0 = payout_test_options(),
+        PayerWallet = ar_wallet:new(),
+        Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
+        Unknown = hb_util:encode(crypto:strong_rand_bytes(32)),
+        Name = <<"path-ledger-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+        Readme = <<"/~node-process@1.0/", Name/binary>>,
+        Unresolvable = <<"/", Name/binary, "~node-process@1.0">>,
+        HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+        {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+        {ok, P4Script} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token-p4.lua"])),
+        _Node = hb_http_server:start_node(Opts0#{
+            <<"port">> => 0,
+            <<"ao-payment-ledger-path">> => Unresolvable,
+            <<"node-processes">> => #{ Name => #{
+                <<"device">> => <<"process@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"module">> => [
+                    #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"token.lua">>, <<"body">> => TokenScript },
+                    #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"p4.lua">>, <<"body">> => P4Script }
+                ],
+                <<"balance">> => #{ Payer => 50 },
+                <<"admin">> => maps:get(<<"operator">>, Opts0)
+            }}
+        }),
+        Opts = hb_http_server:get_opts(),
+        ?assertEqual({ok, 50}, read_p4_ledger_balance_at(Readme, Payer, Opts)),
+        ?assertEqual({ok, 0}, read_p4_ledger_balance_at(Readme, Unknown, Opts)),
+        ?assertEqual({ok, 50}, read_ledger_balance_at(Readme, Payer, Opts)),
+        ?assertEqual({ok, 0}, read_ledger_balance_at(Readme, Unknown, Opts)),
+        Request = hb_message:commit(
+            #{ <<"path">> => <<"/paid">> },
+            #{ <<"priv-wallet">> => PayerWallet }
+        ),
+        [?assertMatch(
+            {error, #{
+                <<"status">> := 500,
+                <<"setting">> := <<"ao-payment-ledger-path">>
+            }},
+            Read
+        ) || Read <- [
+            read_p4_ledger_balance_at(Unresolvable, Payer, Opts),
+            read_ledger_balance_at(Unresolvable, Payer, Opts),
+            balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts)
+        ]]
+    end}.
 -endif.
