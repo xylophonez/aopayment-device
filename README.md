@@ -147,7 +147,10 @@ A payout failure does not undo a successful paid request. An operator may
 repeat the original signed `charge/3` request to inspect its `payout` receipt
 and resume a not-yet-prepared payout without charging again. Normal HTTP
 upload replay remains rejected at admission; it is not a recovery interface.
-The withdrawal stores its exact signed item before one MU submission. Prepared
+The withdrawal stores its exact signed item before one MU submission. If the MU
+connection never opens, the item never left the node: the withdrawal is
+`unsent`, and the next matching retry submits it once. A pending payout is
+reported as the `payment` event `ao_payment_payout_pending`. Prepared
 or uncertain withdrawals never automatically resubmit, including a crash
 between MU acceptance and recording its response. Such cases require operator
 reconciliation against the stored message ID. There is no background retry

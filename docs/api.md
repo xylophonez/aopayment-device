@@ -27,9 +27,14 @@ names its own `withdraw-id`. A signed request is read only from the keys that
 its commitments cover, which must include `withdraw-id`, `recipient` and
 `quantity`; query, path and other unsigned keys are ignored. The device
 serializes requests by `withdraw-id`, persists the exact signed AO item before
-one submission, and persists the submission result. A matching retry returns
-`already-submitted`; a prepared or uncertain record returns `503` for operator
-reconciliation and is never automatically resubmitted. Reusing a
+one submission, and persists the submission result. The MU POST is one attempt
+on its own connection, with no redirect or automatic retry. If that connection
+never opens (refused, unresolvable, connect timeout or TLS handshake failure),
+the record is `unsent` and returns `503`; a matching retry submits the same
+signed item once, to the MU configured at that time. A matching retry of a
+submitted record returns `already-submitted`; a prepared or uncertain record
+returns `503` for operator reconciliation and is never automatically
+resubmitted. Reusing a
 `withdraw-id` with different payment facts returns `409`. An AO MU 2xx response
 proves submission only, not settlement.
 

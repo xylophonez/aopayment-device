@@ -1048,11 +1048,16 @@ submit_reserved_payout(Intent, NodeMsg) ->
 payout_charge_response({ok, Charge}, Intent, Result) ->
     Receipt = case Result of
         {ok, Withdrawal} -> Withdrawal;
-        {error, Reason} -> #{
-            <<"status">> => <<"pending">>,
-            <<"withdraw-id">> => maps:get(<<"withdraw-id">>, Intent, <<>>),
-            <<"reason">> => Reason
-        }
+        {error, Reason} ->
+            WithdrawID = maps:get(<<"withdraw-id">>, Intent, <<>>),
+            %% Native p4 drops this body; report the pending payout.
+            ?event(payment, {ao_payment_payout_pending,
+                {withdraw_id, WithdrawID}, {reason, Reason}}),
+            #{
+                <<"status">> => <<"pending">>,
+                <<"withdraw-id">> => WithdrawID,
+                <<"reason">> => Reason
+            }
     end,
     case is_map(Charge) of
         true -> {ok, Charge#{ <<"payout">> => Receipt }};
@@ -1623,28 +1628,37 @@ submit_and_store_withdrawal(Key, Withdrawal, NodeMsg) ->
 submit_and_store_withdrawal(Key, Withdrawal, NodeMsg, SubmitFun) ->
     case load_withdrawal(Key, NodeMsg) of
         {ok, Existing} ->
-            existing_withdrawal_response(Existing, Withdrawal, NodeMsg);
+            existing_withdrawal_response(Key, Existing, Withdrawal, NodeMsg, SubmitFun);
         not_found ->
-            Prepared = prepare_withdrawal(Withdrawal, NodeMsg),
-            case commit_intent(store_withdrawal(Key, Prepared, NodeMsg), NodeMsg) of
-                ok ->
-                    complete_withdrawal_submission(
-                        Key,
-                        Prepared,
-                        NodeMsg,
-                        SubmitFun
-                    );
-                {error, Reason} ->
-                    payment_import_error(
-                        500,
-                        <<"Unable to persist AO withdrawal intent before submission.">>,
-                        Reason
-                    )
-            end;
+            store_and_submit_withdrawal(
+                Key,
+                prepare_withdrawal(Withdrawal, NodeMsg),
+                NodeMsg,
+                SubmitFun
+            );
         {error, Reason} ->
             payment_import_error(
                 500,
                 <<"Unable to read AO withdrawal state.">>,
+                Reason
+            )
+    end.
+
+%% @doc Persist the signed item as prepared, then make the one submission.
+%% A crash in between leaves it prepared, which is never resubmitted.
+store_and_submit_withdrawal(Key, Prepared, NodeMsg, SubmitFun) ->
+    case commit_intent(store_withdrawal(Key, Prepared, NodeMsg), NodeMsg) of
+        ok ->
+            complete_withdrawal_submission(
+                Key,
+                Prepared,
+                NodeMsg,
+                SubmitFun
+            );
+        {error, Reason} ->
+            payment_import_error(
+                500,
+                <<"Unable to persist AO withdrawal intent before submission.">>,
                 Reason
             )
     end.
@@ -1668,15 +1682,27 @@ complete_withdrawal_submission(Key, Prepared, NodeMsg, SubmitFun) ->
                     )
             end;
         {error, Reason} ->
-            Uncertain = Prepared#{
-                <<"status">> => <<"uncertain">>,
+            %% Only a connection that never opened proves the item never left
+            %% the node. Any other failure may follow delivery.
+            Failed = Prepared#{
+                <<"status">> => case submission_never_sent(Reason) of
+                    true -> <<"unsent">>;
+                    false -> <<"uncertain">>
+                end,
                 <<"submit-error">> => format_reason(Reason)
             },
-            _ = store_withdrawal(Key, Uncertain, NodeMsg),
-            uncertain_withdrawal_error(Uncertain, Reason)
+            _ = store_withdrawal(Key, Failed, NodeMsg),
+            uncertain_withdrawal_error(Failed, Reason)
     end.
 
-existing_withdrawal_response(Existing, Withdrawal, NodeMsg) ->
+%% @doc httpc returns failed_connect only when the connection opened for the
+%% request never completed (refused, unresolvable, connect timeout or TLS
+%% handshake), before any request byte was written. post_legacy_mu makes that
+%% connection its only attempt, so the signed item provably never left.
+submission_never_sent({failed_connect, _}) -> true;
+submission_never_sent(_) -> false.
+
+existing_withdrawal_response(Key, Existing, Withdrawal, NodeMsg, SubmitFun) ->
     case withdrawal_matches(Existing, Withdrawal, NodeMsg) of
         false ->
             withdraw_error(
@@ -1692,6 +1718,19 @@ existing_withdrawal_response(Existing, Withdrawal, NodeMsg) ->
                         }};
                 <<"already-submitted">> ->
                     {ok, withdrawal_response(Existing)};
+                <<"unsent">> ->
+                    %% The same signed item, to the MU configured now, through
+                    %% the same prepared-then-submit guard as a first attempt.
+                    store_and_submit_withdrawal(
+                        Key,
+                        (maps:remove(<<"submit-error">>, Existing))#{
+                            <<"status">> => <<"prepared">>,
+                            <<"submit-url">> =>
+                                hb_maps:get(<<"submit-url">>, Withdrawal, ?DEFAULT_SUBMIT_URL, NodeMsg)
+                        },
+                        NodeMsg,
+                        SubmitFun
+                    );
                 _ ->
                     {error, #{
                         <<"status">> => 503,
@@ -2302,6 +2341,14 @@ submit_prepared_withdrawal(Prepared, NodeMsg) ->
         Error -> Error
     end.
 
+uncertain_withdrawal_error(#{ <<"status">> := <<"unsent">> } = Unsent, Reason) ->
+    {error, #{
+        <<"status">> => 503,
+        <<"body">> =>
+            <<"AO withdrawal was not sent: the MU connection failed. A matching retry submits it.">>,
+        <<"message-id">> => hb_maps:get(<<"message-id">>, Unsent, undefined, #{}),
+        <<"reason">> => format_reason(Reason)
+    }};
 uncertain_withdrawal_error(Prepared, Reason) ->
     {error, #{
         <<"status">> => 503,
@@ -2322,7 +2369,13 @@ post_legacy_mu(SubmitURL0, Item) ->
         "application/octet-stream",
         Body
     },
-    case httpc:request(post, Request, http_options(), [{body_format, binary}]) of
+    %% One attempt on a connection of its own. httpc otherwise resends a POST
+    %% after a redirect, a Retry-After 503, or the close of a reused keep-alive
+    %% connection, and a refused reconnect then hides the delivery. httpc opens
+    %% a new connection for any request that sets socket_opts.
+    HTTPOptions = [{autoredirect, false}, {autoretry, 0} | http_options()],
+    Options = [{body_format, binary}, {socket_opts, [{nodelay, true}]}],
+    case httpc:request(post, Request, HTTPOptions, Options) of
         {ok, {{_, Status, _}, _Headers, ResponseBody}}
                 when Status >= 200, Status < 300 ->
             {ok, #{
@@ -3275,6 +3328,77 @@ prepared_withdrawal_is_never_resubmitted_test() ->
     ),
     ?assertEqual(0, atomics:get(Counter, 1)).
 
+unsent_withdrawal_is_submitted_once_on_retry_test() ->
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-withdrawal-unsent">>),
+    hb_store:start(Store),
+    Wallet = ar_wallet:new(),
+    Opts = #{ store => Store, <<"store">> => Store,
+        priv_wallet => Wallet, <<"priv-wallet">> => Wallet },
+    Parent = self(),
+    Submit = fun(Outcome) ->
+        fun(Prepared, _) -> Parent ! {submitted, Prepared}, Outcome() end
+    end,
+    Submitted = fun Drain(Acc) ->
+        receive {submitted, P} -> Drain([P | Acc]) after 0 -> lists:reverse(Acc) end
+    end,
+    Refused = Submit(fun() -> {error, {failed_connect, [{to_address, {"127.0.0.1", 1}},
+        {inet, [inet], econnrefused}]}} end),
+    Accepted = Submit(fun() -> timer:sleep(25), {ok, #{ <<"status">> => 202 }} end),
+    Base = #{
+        <<"token">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+        <<"recipient">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+        <<"quantity">> => 7,
+        <<"submit-url">> => <<"http://127.0.0.1:1">>
+    },
+    %% Refused: the record is unsent. Concurrent matching retries after the MU
+    %% recovers submit the same signed item exactly once, to the current MU.
+    Down = Base#{ <<"withdraw-id">> => <<"refused">> },
+    Key = withdrawal_key(Down),
+    ?assertMatch({error, #{ <<"status">> := 503 }},
+        submit_and_store_withdrawal(Key, Down, Opts, Refused)),
+    {ok, #{ <<"status">> := <<"unsent">> } = Unsent} = load_withdrawal(Key, Opts),
+    [_] = Submitted([]),
+    Up = Down#{ <<"submit-url">> => <<"http://mu.test">> },
+    Ref = make_ref(),
+    [spawn(fun() -> Parent ! {Ref, with_withdrawal_lock(Key, fun() ->
+            submit_and_store_withdrawal(Key, Up, Opts, Accepted) end)} end)
+        || _ <- lists:seq(1, 4)],
+    Results = [receive {Ref, R} -> R after 10000 -> error(timeout) end
+        || _ <- lists:seq(1, 4)],
+    ?assertEqual(1, length([ok || {ok, #{ <<"status">> := <<"submitted">> }} <- Results])),
+    ?assertEqual(3, length([ok || {ok, #{ <<"status">> := <<"already-submitted">> }} <- Results])),
+    [Resent] = Submitted([]),
+    ?assertEqual(maps:get(<<"signed-item">>, Unsent), maps:get(<<"signed-item">>, Resent)),
+    ?assertEqual(<<"http://mu.test">>, maps:get(<<"submit-url">>, Resent)),
+    {ok, #{ <<"status">> := <<"submitted">>, <<"message-id">> := MessageID }} =
+        load_withdrawal(Key, Opts),
+    ?assertEqual(maps:get(<<"message-id">>, Unsent), MessageID),
+    %% A crash during the retry leaves it prepared, which is never resubmitted.
+    Crash = Base#{ <<"withdraw-id">> => <<"crashed-retry">> },
+    CrashKey = withdrawal_key(Crash),
+    {error, _} = submit_and_store_withdrawal(CrashKey, Crash, Opts, Refused),
+    ?assertExit(crash_after_acceptance, submit_and_store_withdrawal(CrashKey, Crash, Opts,
+        Submit(fun() -> exit(crash_after_acceptance) end))),
+    {ok, #{ <<"status">> := <<"prepared">> }} = load_withdrawal(CrashKey, Opts),
+    ?assertMatch({error, #{ <<"status">> := 503 }},
+        submit_and_store_withdrawal(CrashKey, Crash, Opts, Accepted)),
+    ?assertEqual(2, length(Submitted([]))),
+    %% Any other failure may follow delivery: uncertain, and never resent.
+    [begin
+        Failed = Base#{ <<"withdraw-id">> => WithdrawID },
+        FailedKey = withdrawal_key(Failed),
+        {error, _} = submit_and_store_withdrawal(FailedKey, Failed, Opts,
+            Submit(fun() -> Failure end)),
+        {ok, #{ <<"status">> := <<"uncertain">> }} = load_withdrawal(FailedKey, Opts),
+        ?assertMatch({error, #{ <<"status">> := 503 }},
+            submit_and_store_withdrawal(FailedKey, Failed, Opts, Accepted)),
+        ?assertEqual(1, length(Submitted([])))
+    end || {WithdrawID, Failure} <- [
+        {<<"timeout">>, {error, timeout}},
+        {<<"closed">>, {error, socket_closed_remotely}},
+        {<<"rejected">>, {error, #{ <<"status">> => 500, <<"body">> => <<>> }}}
+    ]].
+
 withdraw_posts_legacy_mu_test_() ->
     {timeout, 30, fun() ->
         {ok, _} = application:ensure_all_started(hackney),
@@ -3345,6 +3469,95 @@ withdraw_posts_legacy_mu_test_() ->
             hb_mock_server:stop(MockHandle)
         end
     end}.
+
+%% A connect failure proves the item never left the node only if it was the
+%% sole attempt. An MU that reads a whole POST on a kept-alive connection and
+%% then dies must not be reported as a connect failure.
+mu_post_connect_failure_only_before_delivery_test_() ->
+    {timeout, 60, fun() ->
+        Item = ar_bundles:sign_item(#tx{ data = <<"1984">> }, ar_wallet:new()),
+        ?assertMatch({error, {failed_connect, _}},
+            post_legacy_mu(<<"http://127.0.0.1:1">>, Item)),
+        ?assertMatch({error, {failed_connect, _}},
+            post_legacy_mu(<<"http://mu.invalid">>, Item)),
+        {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+        {ok, Port} = inet:port(Listen),
+        Parent = self(),
+        Size = byte_size(ar_bundles:serialize(Item)),
+        MU = spawn(fun() -> mu_reads_second_post_then_dies(Listen, Size, Parent) end),
+        ok = gen_tcp:controlling_process(Listen, MU),
+        URL = <<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>,
+        ?assertMatch({ok, #{ <<"status">> := 202 }}, post_legacy_mu(URL, Item)),
+        Second = post_legacy_mu(URL, Item),
+        receive {MU, delivered} -> ok after 5000 -> error(second_post_not_delivered) end,
+        ?assertMatch({error, _}, Second),
+        ?assertNotMatch({error, {failed_connect, _}}, Second),
+        %% Nor is a redirect or Retry-After to an MU that is gone by then.
+        [begin
+            {OnceURL, Once} = mu_answers_once(Size, Response),
+            Answered = post_legacy_mu(OnceURL, Item),
+            receive {Once, delivered} -> ok after 5000 -> error(post_not_delivered) end,
+            ?assertMatch({error, #{ <<"status">> := Status }}, Answered)
+        end || {Status, Response} <- [
+            {307, <<"HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/\r\n"
+                "content-length: 0\r\n\r\n">>},
+            {503, <<"HTTP/1.1 503 Service Unavailable\r\nretry-after: 0\r\n"
+                "content-length: 0\r\n\r\n">>}
+        ]]
+    end}.
+
+mu_answers_once(Size, Response) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Parent = self(),
+    MU = spawn(fun() ->
+        {ok, Socket} = gen_tcp:accept(Listen),
+        ok = recv_mu_post(Socket, Size, <<>>),
+        gen_tcp:close(Listen),
+        Parent ! {self(), delivered},
+        ok = gen_tcp:send(Socket, Response),
+        gen_tcp:close(Socket)
+    end),
+    ok = gen_tcp:controlling_process(Listen, MU),
+    {<<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>, MU}.
+
+mu_reads_second_post_then_dies(Listen, Size, Parent) ->
+    {ok, First} = gen_tcp:accept(Listen),
+    ok = recv_mu_post(First, Size, <<>>),
+    ok = gen_tcp:send(First, <<"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n">>),
+    Self = self(),
+    spawn(fun() ->
+        case gen_tcp:accept(Listen) of
+            {ok, New} -> ok = gen_tcp:controlling_process(New, Self), Self ! {accepted, New};
+            _ -> ok
+        end
+    end),
+    {Second, Data} = next_mu_post(First),
+    ok = recv_mu_post(Second, Size, Data),
+    gen_tcp:close(Listen),
+    Parent ! {self(), delivered},
+    gen_tcp:close(Second),
+    gen_tcp:close(First).
+
+%% The second POST arrives on the kept-alive connection or on a new one.
+next_mu_post(First) ->
+    receive {accepted, New} -> {New, <<>>}
+    after 0 ->
+        case gen_tcp:recv(First, 0, 50) of
+            {ok, Data} -> {First, Data};
+            {error, timeout} -> next_mu_post(First);
+            {error, closed} ->
+                receive {accepted, New} -> {New, <<>>} after 5000 -> error(no_second_post) end
+        end
+    end.
+
+recv_mu_post(Socket, Size, Acc) ->
+    case binary:split(Acc, <<"\r\n\r\n">>) of
+        [_Head, Body] when byte_size(Body) >= Size -> ok;
+        _ ->
+            {ok, Data} = gen_tcp:recv(Socket, 0, 5000),
+            recv_mu_post(Socket, Size, <<Acc/binary, Data/binary>>)
+    end.
 
 reservation_request_requires_p4_admission_target_test() ->
     Wallet = ar_wallet:new(),
@@ -3845,6 +4058,29 @@ payout_native_debit_before_charged_crash_reconciles_test_() ->
                 <<"payout">> := #{ <<"status">> := <<"submitted">> }}},
                 charge(#{}, Charge, Opts)),
             ?assertEqual({ok, 43}, read_p4_ledger_balance_at(configured_ledger_path(Opts), Payer, Opts)),
+            ?assertEqual(1, length(hb_mock_server:get_requests(Mock, payout)))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% BugCraft refused-mu-strands-payout (audit F7): the MU refuses the
+%% connection, so the debited payout never left the node. Once the MU is back,
+%% the operator's retry of the same charge submits it exactly once.
+payout_refused_by_mu_is_submitted_once_after_recovery_test_() ->
+    {timeout, 120, fun() ->
+        {Opts, Payer, _Request, Charge, _Node, Mock} = payout_native_ledger_fixture(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            Down = Opts#{ <<"ao-payment-submit-url">> => <<"http://127.0.0.1:1">> },
+            {ok, First} = charge(#{}, Charge, Down),
+            ?assertMatch(#{ <<"payout">> := #{ <<"status">> := <<"pending">> }}, First),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertEqual([], hb_mock_server:get_requests(Mock, payout)),
+            Retry = charge(#{}, Charge, Opts),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertEqual(1, length(hb_mock_server:get_requests(payout, 1, Mock, 3000))),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"submitted">> }}}, Retry),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"already-submitted">> }}},
+                charge(#{}, Charge, Opts)),
             ?assertEqual(1, length(hb_mock_server:get_requests(Mock, payout)))
         after hb_mock_server:stop(Mock) end
     end}.
