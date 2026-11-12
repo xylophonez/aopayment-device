@@ -167,28 +167,27 @@ charge_locked(Base, Req, LedgerPath, Account, Recipient, Quantity, NodeMsg) ->
             Error;
         {ok, Reservation, ReservationState} ->
             Reserved = hb_maps:get(<<"amount">>, Reservation, 0, NodeMsg),
-            case Quantity =< Reserved of
-                false ->
-                    {error, #{
-                        <<"status">> => 402,
-                        <<"body">> => <<"Measured charge exceeds the reserved maximum.">>,
-                        <<"price">> => Quantity,
-                        <<"reserved">> => Reserved
-                    }};
-                true ->
-                    charge_sufficient_balance(
-                        Base,
-                        Req,
-                        LedgerPath,
-                        Account,
-                        Recipient,
-                        Quantity,
-                        ReservationKey,
-                        ReservationState,
-                        LedgerOpts,
-                        NodeMsg
-                    )
-            end;
+            %% The hold bounded admission against p4's estimate. The request
+            %% has run, so it owes its measured price; any part above the hold
+            %% is paid only from credit that no other live hold guarantees.
+            Required =
+                case Quantity =< Reserved of
+                    true -> Quantity;
+                    false -> Quantity + reserved_total(ReservationState) - Reserved
+                end,
+            charge_sufficient_balance(
+                Base,
+                Req,
+                LedgerPath,
+                Account,
+                Recipient,
+                Quantity,
+                Required,
+                ReservationKey,
+                ReservationState,
+                LedgerOpts,
+                NodeMsg
+            );
         {terminal, #{ <<"status">> := <<"charged">> } = Reservation, _State} ->
             case prepared_charge_matches(Reservation, Req, Account, Quantity, NodeMsg) of
                 true ->
@@ -231,6 +230,7 @@ charge_locked(Base, Req, LedgerPath, Account, Recipient, Quantity, NodeMsg) ->
                         Account,
                         Recipient,
                         Quantity,
+                        Quantity,
                         undefined,
                         undefined,
                         LedgerOpts,
@@ -246,13 +246,14 @@ charge_sufficient_balance(
     Account,
     Recipient,
     Quantity,
+    Required,
     ReservationKey,
     ReservationState,
     LedgerOpts,
     NodeMsg
 ) ->
     case read_p4_ledger_balance_at(LedgerPath, Account, LedgerOpts) of
-        {ok, PayerBalance} when PayerBalance >= Quantity ->
+        {ok, PayerBalance} when PayerBalance >= Required ->
             apply_reserved_charge(
                 Base,
                 Req,
@@ -267,11 +268,21 @@ charge_sufficient_balance(
                 NodeMsg
             );
         {ok, Balance} ->
+            %% p4 charges only after execution, so this request ran unpaid.
+            ?event(payment,
+                {executed_request_unpaid,
+                    {account, Account},
+                    {price, Quantity},
+                    {required, Required},
+                    {balance, Balance}
+                }
+            ),
             {error, #{
                 <<"status">> => 402,
                 <<"body">> => <<"Insufficient funds">>,
                 <<"balance">> => Balance,
-                <<"price">> => Quantity
+                <<"price">> => Quantity,
+                <<"required">> => Required
             }};
         Error ->
             Error
@@ -1093,7 +1104,12 @@ reserved_total(State) ->
         fun(_Key, Entry, Acc) ->
             case hb_maps:get(<<"status">>, Entry, undefined, #{}) of
                 <<"reserved">> -> Acc + hb_maps:get(<<"amount">>, Entry, 0, #{});
-                <<"charging">> -> Acc + hb_maps:get(<<"amount">>, Entry, 0, #{});
+                %% An in-flight charge may debit more than its hold.
+                <<"charging">> ->
+                    Acc + max(
+                        hb_maps:get(<<"amount">>, Entry, 0, #{}),
+                        hb_maps:get(<<"quantity">>, Entry, 0, #{})
+                    );
                 _ -> Acc
             end
         end,
@@ -3795,6 +3811,153 @@ same_request_cannot_reuse_active_reservation_test() ->
             Opts
         )
     ).
+
+%% A node with a real hyper-token Lua ledger, the payer funded with `Balance',
+%% this device as the P4 ledger and `Extra' merged over the node message.
+p4_ledger_node(Balance, Cap, Extra) ->
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"p4-ledger-node">>),
+    hb_store:start(Store),
+    HostWallet = ar_wallet:new(),
+    Host = hb_util:human_id(ar_wallet:to_address(HostWallet)),
+    PayerWallet = ar_wallet:new(),
+    Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
+    Name = <<"p4-ledger-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    Ledger = <<"/~node-process@1.0/", Name/binary>>,
+    HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+    {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+    {ok, P4Script} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token-p4.lua"])),
+    Base = #{
+        store => Store, <<"store">> => Store,
+        priv_wallet => HostWallet, <<"priv-wallet">> => HostWallet,
+        <<"port">> => 0,
+        <<"operator">> => Host, <<"p4-recipient">> => Host,
+        <<"ao-payment-token">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+        <<"ao-payment-deposit-address">> => Host,
+        <<"ao-payment-ledger-path">> => Ledger,
+        <<"ao-payment-reservation-amount">> => Cap,
+        <<"ao-payment-auto-withdraw">> => false,
+        <<"p4-non-chargable-routes">> => [
+            #{ <<"template">> => <<"/~node-process@1.0/*">> },
+            #{ <<"template">> => <<"/~p4@1.0/balance">> }
+        ],
+        <<"node-processes">> => #{ Name => #{
+            <<"device">> => <<"process@1.0">>,
+            <<"execution-device">> => <<"lua@5.3a">>,
+            <<"scheduler-device">> => <<"scheduler@1.0">>,
+            <<"module">> => [
+                #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"token.lua">>,
+                    <<"body">> => TokenScript },
+                #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"p4.lua">>,
+                    <<"body">> => P4Script }
+            ],
+            <<"balance">> => #{ Payer => Balance },
+            <<"admin">> => Host
+        }}
+    },
+    Node = hb_http_server:start_node(maps:merge(Base, Extra)),
+    #{ node => Node, opts => hb_http_server:get_opts(), ledger => Ledger,
+        host => Host, payer => Payer, payer_wallet => PayerWallet }.
+
+p4_ledger_processor(PricingDevice) ->
+    #{
+        <<"device">> => <<"p4@1.0">>,
+        <<"ledger-device">> => <<"ao-payment@1.11">>,
+        <<"pricing-device">> => PricingDevice
+    }.
+
+%% The hold bounds admission against p4's estimate, not the measured price.
+%% An upload whose metered price exceeds the hold is bundled by the time p4
+%% charges it, so it is charged that price whenever the payer can cover it.
+measured_price_above_hold_is_charged_after_bundling_test_() ->
+    {timeout, 120, fun() ->
+        {ServerHandle, GatewayOpts} =
+            hb_mock_server:start_arweave_gateway(#{
+                price => {200, <<"12345">>},
+                tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+            }),
+        try
+            Rate = 2,
+            Item = hb_message:commit(
+                #{ <<"data">> => <<"metered-bundler-item">>, <<"test">> => <<"over-hold">> },
+                #{ <<"priv-wallet">> => ar_wallet:new() },
+                <<"ans104@1.0">>
+            ),
+            ItemSize = byte_size(ar_bundles:serialize(hb_message:convert(
+                Item,
+                #{ <<"device">> => <<"ans104@1.0">>, <<"bundle">> => true },
+                <<"structured@1.0">>,
+                #{}
+            ))),
+            Price = ItemSize * Rate,
+            Cap = 100,
+            ?assert(Price > Cap),
+            Funds = Price + 50,
+            Processor = p4_ledger_processor(<<"metering@1.0">>),
+            Extra = GatewayOpts#{
+                <<"bundler-max-items">> => 1,
+                <<"metering-rates">> => #{
+                    <<"arweave-bytes">> => Rate,
+                    <<"beam-reductions">> => 0
+                },
+                <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor }
+            },
+            #{ node := Node, opts := Opts, ledger := Ledger, host := Host,
+                payer := Payer, payer_wallet := PayerWallet } =
+                    p4_ledger_node(Funds, Cap, Extra),
+            Upload = hb_message:commit(
+                #{
+                    <<"path">> => <<"/~bundler@1.0/tx">>,
+                    <<"bundler-subject">> => <<"body">>,
+                    <<"body">> => Item
+                },
+                #{ <<"priv-wallet">> => PayerWallet }
+            ),
+            ?assertMatch({ok, _}, hb_http:post(Node, Upload, #{})),
+            ?assertMatch([_], hb_mock_server:get_requests(tx, 1, ServerHandle, 5000)),
+            ?assertEqual({ok, Funds - Price}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertEqual({ok, Price}, read_p4_ledger_balance_at(Ledger, Host, Opts))
+        after
+            hb_mock_server:stop(ServerHandle)
+        end
+    end}.
+
+%% The part of a measured price above its own hold comes only from credit no
+%% other live hold guarantees. When that credit cannot cover it, the executed
+%% request is refused with a visible 402 and nothing is debited.
+measured_price_above_hold_never_spends_another_hold_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := PayerWallet } = p4_ledger_node(100, 10, #{}),
+        [First, Second] = [
+            hb_message:commit(
+                #{ <<"path">> => <<"/paid">>, <<"nonce">> => N },
+                #{ <<"priv-wallet">> => PayerWallet }
+            )
+         || N <- [1, 2]
+        ],
+        Hold = fun(Request) ->
+            balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts)
+        end,
+        Charge = fun(Request, Quantity) ->
+            charge(#{}, hb_message:commit(
+                #{ <<"account">> => Payer, <<"recipient">> => Host,
+                    <<"quantity">> => Quantity, <<"request">> => Request },
+                Opts
+            ), Opts)
+        end,
+        ?assertEqual({ok, 10}, Hold(First)),
+        ?assertEqual({ok, 10}, Hold(Second)),
+        ?assertMatch(
+            {error, #{ <<"status">> := 402, <<"price">> := 91, <<"required">> := 101 }},
+            Charge(First, 91)
+        ),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertMatch({ok, _}, Charge(First, 90)),
+        ?assertEqual({ok, 10}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertMatch({ok, _}, Charge(Second, 10)),
+        ?assertEqual({ok, 0}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Host, Opts))
+    end}.
 
 import_record_survives_fresh_options_test() ->
     Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-imports">>),

@@ -79,10 +79,12 @@ override that route. With a positive `ao-payment-reservation-amount`,
 nested request and reports only unreserved credit to concurrent requests.
 
 `charge/3` accepts only a positive, operator-signed P4 charge to the configured
-P4 recipient. It checks the measured amount against the reservation and current
-balance, persists a sanitized node-signed charge plus the pre-charge balances,
-and pushes it into the configured ledger once. A completed request is not
-charged again, and the same signed request cannot reuse an active reservation.
+P4 recipient. The reservation bounds admission only: a measured amount above it
+is charged when credit no other active reservation holds covers the excess, and
+is otherwise refused with `402`. It persists a sanitized node-signed charge plus
+the pre-charge balances, and pushes it into the configured ledger once. A
+completed request is not charged again, and the same signed request cannot
+reuse an active reservation.
 
 HyperBEAM's pinned process scheduler does not deduplicate an identical signed
 charge submitted twice. For that reason, an interrupted charge is never

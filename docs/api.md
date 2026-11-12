@@ -89,7 +89,9 @@ Behavior:
 - fails with status `500` if `ledger-path` is missing;
 - rejects unsigned, non-operator, missing-recipient, zero, and negative charge
   requests;
-- rejects a measured charge above its reservation or current local balance;
+- charges the measured price of the executed request: a price above its
+  reservation is paid from credit no other active reservation holds, and a
+  price that credit cannot cover returns `402` with the `required` credit;
 - requires the recipient to match trusted node configuration;
 - records a durable charge intent and pre-charge balances, pushes a sanitized
   node-signed request into `<ledger-path>/push` once, and records a terminal
