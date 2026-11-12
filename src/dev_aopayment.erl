@@ -136,7 +136,7 @@ charge(Base, Req, NodeMsg) ->
         LedgerPath ->
             case validate_charge_request(Base, Req, NodeMsg) of
                 {ok, Account, Recipient, Quantity} ->
-                    with_account_lock(
+                    Charged = with_account_lock(
                         LedgerPath,
                         Account,
                         fun() ->
@@ -150,7 +150,9 @@ charge(Base, Req, NodeMsg) ->
                                 NodeMsg
                             )
                         end
-                    );
+                    ),
+                    %% The account lock covers ledger accounting only.
+                    submit_owed_payout(Charged, NodeMsg);
                 Error ->
                     Error
             end
@@ -1005,10 +1007,19 @@ confirm_prepared_charge(Account, Key, Quantity, State, NodeMsg) ->
             end
     end.
 
-%% @doc All charged paths converge here after durable charge completion.
+%% @doc All charged paths converge here after durable charge completion, still
+%% under the payer's account lock. An owed payout is handed back to charge/3,
+%% which submits it once that lock is released.
+finish_reserved_charge(#{ <<"payout-intent">> := _ }, Account, Key, Success, _NodeMsg) ->
+    {payout_owed, Account, Key, Success};
+finish_reserved_charge(_Entry, _Account, _Key, Success, _NodeMsg) ->
+    Success.
+
+%% @doc Submit the payout of a durable charge outside the account lock. Its
+%% at-most-once guard is the payout's own withdrawal record and lock.
 %% P4 remains successful even if payout is pending: an operator can repeat the
 %% signed charge to inspect or resume payout without another debit or upload.
-finish_reserved_charge(#{ <<"payout-intent">> := _ }, Account, Key, Success, NodeMsg) ->
+submit_owed_payout({payout_owed, Account, Key, Success}, NodeMsg) ->
     case load_reservations(Account, NodeMsg) of
         {ok, State} ->
             case maps:get(Key, State, undefined) of
@@ -1022,8 +1033,8 @@ finish_reserved_charge(#{ <<"payout-intent">> := _ }, Account, Key, Success, Nod
             end;
         Error -> payout_charge_response(Success, #{}, Error)
     end;
-finish_reserved_charge(_Entry, _Account, _Key, Success, _NodeMsg) ->
-    Success.
+submit_owed_payout(Result, _NodeMsg) ->
+    Result.
 
 submit_reserved_payout(Intent, NodeMsg) ->
     WalletOpts = wallet_opts(NodeMsg),
@@ -3825,6 +3836,11 @@ payout_test_charge(Opts) ->
         #{ Key => #{ <<"status">> => <<"reserved">>, <<"amount">> => 10 } }, Opts),
     {Account, Key, State}.
 
+%% finish_reserved_charge/5, then the payout submission charge/3 makes once the
+%% account lock is released.
+payout_after_charge(Entry, Account, Key, Success, Opts) ->
+    submit_owed_payout(finish_reserved_charge(Entry, Account, Key, Success, Opts), Opts).
+
 payout_intent_is_exact_and_bound_before_debit_test() ->
     Opts = payout_test_options(),
     {Account, Key, State} = payout_test_charge(Opts),
@@ -3888,12 +3904,12 @@ payout_waits_for_durable_charge_and_policy_matches_test() ->
     Intent = maps:get(<<"payout-intent">>, maps:get(Key, State)),
     Success = {ok, #{ <<"status">> => <<"already-charged">> }},
     ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">> }}},
-        finish_reserved_charge(maps:get(Key, State), Account, Key, Success, Opts)),
+        payout_after_charge(maps:get(Key, State), Account, Key, Success, Opts)),
     ?assertEqual(not_found, load_withdrawal(withdrawal_key(Intent), Opts)),
     ok = consume_reservation(Account, Key, 7, State, Opts),
     [begin
         ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">> }}},
-            finish_reserved_charge(maps:get(Key, State), Account, Key, Success, Changed)),
+            payout_after_charge(maps:get(Key, State), Account, Key, Success, Changed)),
         ?assertEqual(not_found, load_withdrawal(withdrawal_key(Intent), Opts))
     end || Changed <- [
         Opts#{ <<"ao-payment-withdraw-recipient">> => hb_util:encode(crypto:strong_rand_bytes(32)) },
@@ -3916,7 +3932,7 @@ payout_charged_retry_converges_once_after_reload_test_() ->
             ok = consume_reservation(Account, Key, 7, State, Opts),
             RestartOpts = Opts#{ <<"ao-payment-auto-withdraw">> => false },
             Parent = self(), Ref = make_ref(),
-            [spawn(fun() -> Parent ! {Ref, finish_reserved_charge(maps:get(Key, State), Account, Key,
+            [spawn(fun() -> Parent ! {Ref, payout_after_charge(maps:get(Key, State), Account, Key,
                 {ok, #{ <<"status">> => <<"already-charged">> }}, RestartOpts)} end)
                 || _ <- lists:seq(1, 4)],
             Results = [receive {Ref, R} -> R after 10000 -> error(timeout) end
@@ -3946,7 +3962,7 @@ payout_prepared_and_uncertain_submission_never_retries_test() ->
         ok = store_withdrawal(withdrawal_key(Intent), Prepared, Opts),
         ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">>,
             <<"reason">> := #{ <<"status">> := 503 } }}},
-            finish_reserved_charge(maps:get(Key, State), Account, Key, {ok, #{}}, Opts)),
+            payout_after_charge(maps:get(Key, State), Account, Key, {ok, #{}}, Opts)),
         {ok, Prepared} = load_withdrawal(withdrawal_key(Intent), Opts)
     end || Status <- [<<"prepared">>, <<"uncertain">>]].
 
@@ -3962,7 +3978,7 @@ payout_crash_after_acceptance_keeps_prepared_and_never_resubmits_test() ->
     {ok, #{ <<"status">> := <<"prepared">> }} = load_withdrawal(WithdrawalKey, Opts),
     ok = consume_reservation(Account, Key, 7, State, Opts),
     ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">> }}},
-        finish_reserved_charge(maps:get(Key, State), Account, Key, {ok, #{}}, Opts)),
+        payout_after_charge(maps:get(Key, State), Account, Key, {ok, #{}}, Opts)),
     ?assertEqual(1, atomics:get(Counter, 1)).
 
 payout_native_ledger_fixture(NoDebit) ->
@@ -4180,6 +4196,45 @@ ledger_slot_state_read_is_retried_test() ->
         Read(0, {ok, #{ <<"balance">> => #{ <<"payer">> => <<"4.5">> } }}),
         ?LEDGER_READ_ATTEMPTS)),
     ?assertEqual(1, atomics:get(Calls, 1)).
+
+%% BugCraft mu-call-in-account-lock (audit F82): while the payout POST waits
+%% on an MU that accepted the connection and never answers, the payer's
+%% account lock is free. The timed-out payout stays uncertain and unsent again.
+payout_slow_mu_does_not_hold_payer_account_lock_test_() ->
+    {timeout, 150, fun() ->
+        {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+        {ok, Port} = inet:port(Listen),
+        Parent = self(), Ref = make_ref(),
+        Hold = spawn(fun Loop() ->
+            case gen_tcp:accept(Listen) of
+                {ok, _Sock} -> Parent ! {Ref, mu_connected}, Loop();
+                _ -> ok
+            end
+        end),
+        ok = gen_tcp:controlling_process(Listen, Hold),
+        Slow = <<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>,
+        {Opts, Payer, _Request, Charge, _Node, Mock} = payout_native_ledger_fixture(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            spawn(fun() ->
+                Parent ! {Ref, charge(#{}, Charge, Opts#{ <<"ao-payment-submit-url">> => Slow })}
+            end),
+            receive {Ref, mu_connected} -> ok after 30000 -> error(payout_not_posted) end,
+            T0 = erlang:monotonic_time(millisecond),
+            {ok, _} = balance(#{}, #{ <<"target">> => Payer }, Opts),
+            Waited = erlang:monotonic_time(millisecond) - T0,
+            ?assertMatch(Ms when Ms < 2000, Waited),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">> }}},
+                receive {Ref, R} when R =/= mu_connected -> R after 60000 -> timeout end),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">> }}},
+                charge(#{}, Charge, Opts)),
+            ?assertEqual([], hb_mock_server:get_requests(Mock, payout))
+        after
+            hb_mock_server:stop(Mock),
+            exit(Hold, kill)
+        end
+    end}.
 
 request_scope_signing_uses_registered_node_wallet_test_() ->
     {timeout, 30, fun() ->
