@@ -62,7 +62,10 @@ ingest_verified_payment(PaymentKey, Payment, NodeMsg) ->
         not_found ->
             case prepare_payment_import(Payment, NodeMsg) of
                 {ok, PendingPayment} ->
-                    case store_import(PaymentKey, PendingPayment, NodeMsg) of
+                    case commit_intent(
+                        store_import(PaymentKey, PendingPayment, NodeMsg),
+                        NodeMsg
+                    ) of
                         ok ->
                             schedule_new_import(
                                 PaymentKey,
@@ -935,7 +938,7 @@ mark_reservation_charging(
 
 store_charging_reservation(Account, Key, Entry, State, NodeMsg) ->
     NewState = State#{ Key => Entry },
-    case store_reservations(Account, NewState, NodeMsg) of
+    case commit_intent(store_reservations(Account, NewState, NodeMsg), NodeMsg) of
         ok -> {ok, NewState};
         Error -> Error
     end.
@@ -1623,7 +1626,7 @@ submit_and_store_withdrawal(Key, Withdrawal, NodeMsg, SubmitFun) ->
             existing_withdrawal_response(Existing, Withdrawal, NodeMsg);
         not_found ->
             Prepared = prepare_withdrawal(Withdrawal, NodeMsg),
-            case store_withdrawal(Key, Prepared, NodeMsg) of
+            case commit_intent(store_withdrawal(Key, Prepared, NodeMsg), NodeMsg) of
                 ok ->
                     complete_withdrawal_submission(
                         Key,
@@ -2531,6 +2534,20 @@ persistent_state_write(Path, Value, NodeMsg) ->
                 Other -> {error, {unexpected_store_write, Other}}
             end
     end.
+
+%% @doc Commit a written intent record before the side effect it guards, as
+%% `dev_bundler' commits an item before answering its upload. The LMDB store
+%% buffers writes until its next timed commit, so a node killed in between
+%% would lose the record that makes the side effect happen at most once.
+commit_intent(ok, NodeMsg) ->
+    Opts = hb_store:scope(NodeMsg, local),
+    case hb_store:flush(hb_opts:get(store, no_viable_store, Opts), Opts) of
+        ok -> ok;
+        {error, Reason} -> {error, Reason};
+        Other -> {error, {unexpected_store_flush, Other}}
+    end;
+commit_intent(Error, _NodeMsg) ->
+    Error.
 
 direct_get(Key, Map) when is_map(Map) ->
     maps:get(Key, Map, undefined);
@@ -3972,6 +3989,125 @@ credit_notice(ExtraTags) ->
 tag(Name, Value) ->
     #{ <<"name">> => Name, <<"value">> => Value }.
 
+%% The node's default primary store is LMDB, whose writes `elmdb' buffers until
+%% its next timed commit. A node killed (OOM, low-memory killer, power loss)
+%% just after the MU accepts a transfer must still find the withdrawal intent,
+%% so a retry of the same withdraw-id never signs or submits a second transfer.
+withdrawal_intent_survives_node_kill_test_() ->
+    {timeout, 120, fun() ->
+        {ok, _} = application:ensure_all_started(hackney),
+        ok = hb_http:start(),
+        ok = hb_http_client:init_prometheus(),
+        {ok, MU, Mock} = hb_mock_server:start([
+            {"/", submit, {202, <<"{\"message\":\"Processing DataItem\"}">>}}
+        ]),
+        Dir = list_to_binary(filename:absname(
+            "cache-TEST/ao-payment-kill-" ++
+                integer_to_list(erlang:unique_integer([positive])))),
+        Store = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Dir },
+        Wallet = ar_wallet:new(),
+        Recipient = hb_util:encode(crypto:strong_rand_bytes(32)),
+        NodeMsg = hb_private:set(
+            #{
+                store => Store, <<"store">> => Store,
+                priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+                <<"ao-payment-withdraw-recipient">> => Recipient,
+                <<"ao-payment-submit-url">> => MU
+            },
+            <<"ao-payment-withdraw-secret">>, <<"kill-secret">>, #{}),
+        Req = #{
+            <<"recipient">> => Recipient, <<"quantity">> => <<"7">>,
+            <<"withdraw-id">> => <<"kill-withdrawal">>,
+            <<"withdraw-secret">> => <<"kill-secret">>
+        },
+        Root = code:root_dir(),
+        Paths = [P || P <- code:get_path(), not lists:prefix(Root, P)],
+        Peer =
+            case peer:start(#{ connection => standard_io,
+                    args => lists:append([["-pa", P] || P <- Paths]) }) of
+                {ok, P0} -> P0;
+                {ok, P0, _} -> P0
+            end,
+        % The peer runs the source module: the packaged test copy renames
+        % literal module atoms, so the name is built at runtime.
+        Src = list_to_atom("dev_" ++ "aopayment"),
+        try
+            case code:get_object_code(Src) of
+                {Src, Bin, File} ->
+                    {module, Src} =
+                        peer:call(Peer, code, load_binary, [Src, File, Bin]);
+                error -> ok
+            end,
+            OsPid = peer:call(Peer, os, getpid, []),
+            _ = peer:call(Peer, hb_store, start, [Store], 60000),
+            {ok, #{ <<"status">> := <<"submitted">>, <<"message-id">> := Sent }} =
+                peer:call(Peer, Src, withdraw, [#{}, Req, NodeMsg], 60000),
+            ?assertEqual(1, length(hb_mock_server:get_requests(submit, 1, Mock))),
+            Mon = erlang:monitor(process, Peer),
+            _ = os:cmd("kill -9 " ++ OsPid),
+            receive {'DOWN', Mon, process, Peer, _} -> ok
+            after 30000 -> error(peer_not_killed)
+            end,
+            % The intent of the accepted transfer survives, and the retry
+            % submits nothing new (it may report the outcome as uncertain).
+            Loaded = load_withdrawal(<<"kill-withdrawal">>, NodeMsg),
+            Retry = withdraw(#{}, Req, NodeMsg),
+            ?assertMatch(
+                {{ok, #{ <<"message-id">> := Sent }}, 1},
+                {Loaded, length(hb_mock_server:get_requests(Mock, submit))}),
+            ?assertNotMatch({ok, #{ <<"status">> := <<"submitted">> }}, Retry)
+        after
+            catch peer:stop(Peer),
+            hb_mock_server:stop(Mock)
+        end
+    end}.
+
+%% The charge intent (with its payout intent) and the import intent are
+%% committed before the ledger is pushed or the Credit-Notice is scheduled:
+%% `elmdb' holds no uncommitted write at those points.
+charge_and_import_intents_commit_before_ledger_effects_test_() ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(hackney),
+        ok = hb_http:start(),
+        ok = hb_http_client:init_prometheus(),
+        Store = #{
+            <<"store-module">> => hb_store_lmdb,
+            <<"name">> => list_to_binary(filename:absname(
+                "cache-TEST/ao-payment-commit-" ++
+                    integer_to_list(erlang:unique_integer([positive])))),
+            <<"flush-every">> => 0
+        },
+        ok = hb_store:start(Store),
+        #{ <<"db">> := DB } = hb_store:find(Store),
+        Opts = (payout_test_options())#{ store => Store, <<"store">> => Store },
+        {_Account, _Key, _State} = payout_test_charge(Opts),
+        Charging = elmdb:overlay_count(DB),
+        Self = self(),
+        {ok, Node, Mock} = hb_mock_server:start([
+            {"/[...]", schedule, fun(_Req) ->
+                Self ! {scheduled, elmdb:overlay_count(DB)},
+                {200, <<>>}
+            end}
+        ]),
+        try
+            Payment = #{
+                <<"token">> => maps:get(<<"ao-payment-token">>, Opts),
+                <<"message-id">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"ledger">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"ledger-path">> => <<"/~node-process@1.0/ao-payment-commit-ledger">>,
+                <<"sender">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"recipient">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"quantity">> => <<"7">>
+            },
+            ImportOpts = Opts#{
+                ao_payment_node => Node, <<"ao-payment-node">> => Node,
+                <<"ao-payment-settlement-timeout-ms">> => 1
+            },
+            _ = ingest_verified_payment(payment_key(Payment), Payment, ImportOpts),
+            Scheduled = receive {scheduled, N} -> N after 10000 -> not_scheduled end,
+            ?assertEqual({0, 0}, {Charging, Scheduled})
+        after hb_mock_server:stop(Mock) end
+    end}.
 
 %% Auto-payout node (payout_test_options: reservation cap 10, operator = node
 %% wallet = deposit address) whose real hyper-token ledger also accepts this
