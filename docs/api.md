@@ -9,6 +9,10 @@ scope values but cannot change the token, deposit address, ledger identity, or
 ledger route. Self-transfers and non-positive quantities are rejected. Imports
 are durably keyed by token and AO message ID before the local notice is
 scheduled. A retry observes settlement without scheduling the notice again.
+Settlement is proved only by the ledger's own result at the slot its scheduler
+assigned to that notice. A notice without that slot, or one the ledger did not
+apply, is never marked imported; it returns an error for operator
+reconciliation.
 
 ## `verify/3`
 

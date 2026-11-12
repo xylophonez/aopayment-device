@@ -1693,14 +1693,9 @@ credit_to_payment(CreditMsg, Expected, NodeMsg) ->
 prepare_payment_import(Payment, NodeMsg) ->
     case read_ledger_balance(Payment, NodeMsg) of
         {ok, BeforeBalance} ->
-            Quantity =
-                hb_util:int(
-                    hb_maps:get(<<"quantity">>, Payment, undefined, NodeMsg)
-                ),
             {ok, Payment#{
                 <<"status">> => <<"prepared">>,
                 <<"balance-before">> => BeforeBalance,
-                <<"expected-balance">> => BeforeBalance + Quantity,
                 <<"credit-notice">> => prepare_credit_notice(Payment, NodeMsg)
             }};
         Error ->
@@ -1709,8 +1704,13 @@ prepare_payment_import(Payment, NodeMsg) ->
 
 schedule_new_import(PaymentKey, PendingPayment, NodeMsg) ->
     case schedule_credit_notice(PendingPayment, NodeMsg) of
-        {ok, _ScheduleResult} ->
-            ScheduledPayment = PendingPayment#{ <<"status">> => <<"scheduled">> },
+        {ok, Assignment} ->
+            ScheduledPayment =
+                with_ledger_slot(
+                    PendingPayment#{ <<"status">> => <<"scheduled">> },
+                    Assignment,
+                    NodeMsg
+                ),
             case store_import(PaymentKey, ScheduledPayment, NodeMsg) of
                 ok -> settle_import(PaymentKey, ScheduledPayment, NodeMsg);
                 {error, Reason} ->
@@ -1729,7 +1729,7 @@ schedule_new_import(PaymentKey, PendingPayment, NodeMsg) ->
     end.
 
 settle_import(PaymentKey, PendingPayment, NodeMsg) ->
-    case await_imported_payment(PendingPayment, NodeMsg) of
+    case await_imported_payment(PaymentKey, PendingPayment, NodeMsg) of
         {ok, ImportedPayment0} ->
             ImportedPayment = maps:remove(
                 <<"credit-notice">>,
@@ -2034,81 +2034,197 @@ schedule_credit_notice_at(LedgerRoute, CreditNotice, Opts, NodeMsg) ->
             {error, {Class, Reason}}
     end.
 
-await_imported_payment(Payment, NodeMsg) ->
-    BeforeBalance =
-        hb_maps:get(<<"balance-before">>, Payment, 0, NodeMsg),
-    ExpectedBalance =
-        hb_maps:get(
-            <<"expected-balance">>,
-            Payment,
-            BeforeBalance +
-                hb_util:int(hb_maps:get(<<"quantity">>, Payment, undefined, NodeMsg)),
-            NodeMsg
-        ),
-    Deadline =
-        erlang:monotonic_time(millisecond) + settlement_timeout_ms(NodeMsg),
-    wait_for_ledger_credit(
-        Payment,
-        BeforeBalance,
-        ExpectedBalance,
-        Deadline,
-        undefined,
-        NodeMsg
-    ).
+%% @doc Record the process and slot that the scheduler assigned to this exact
+%% Credit-Notice. An assignment of any other message records neither.
+with_ledger_slot(Payment, Assignment, NodeMsg) ->
+    try
+        Notice = hb_maps:get(<<"credit-notice">>, Payment, undefined, NodeMsg),
+        Body = hb_maps:get(<<"body">>, Assignment, undefined, NodeMsg),
+        true = hb_message:id(Body, signed, NodeMsg) =:=
+            hb_message:id(Notice, signed, NodeMsg),
+        Process = hb_util:human_id(
+            hb_maps:get(<<"process">>, Assignment, undefined, NodeMsg)),
+        Slot = hb_util:int(hb_maps:get(<<"slot">>, Assignment, undefined, NodeMsg)),
+        true = Slot >= 0,
+        Payment#{ <<"ledger-process">> => Process, <<"ledger-slot">> => Slot }
+    catch
+        _:_ -> Payment
+    end.
 
-wait_for_ledger_credit(Payment, BeforeBalance, ExpectedBalance, Deadline, _LastSeen, NodeMsg) ->
-    case read_ledger_balance(Payment, NodeMsg) of
-        {ok, Balance} when Balance >= ExpectedBalance ->
-            {ok, Payment#{
-                <<"status">> => <<"imported">>,
-                <<"balance-before">> => BeforeBalance,
-                <<"balance-after">> => Balance,
-                <<"expected-balance">> => ExpectedBalance
-            }};
-        {ok, Balance} ->
-            wait_or_timeout(
+%% @doc Settle an import only on the ledger's own result for an assignment of
+%% its Credit-Notice. The slot from the scheduler's reply settles it when its
+%% result is ok. Otherwise (a lost reply, a duplicate's slot, or a record from
+%% before slots were stored) the first assignment of the notice in the
+%% ledger's schedule is recorded and settles it. Without one, nothing is
+%% imported.
+await_imported_payment(PaymentKey, Payment, NodeMsg) ->
+    case recorded_credit_status(Payment, NodeMsg) of
+        {ok, <<"ok">>} ->
+            {ok, Payment#{ <<"status">> => <<"imported">> }};
+        _ ->
+            case first_credit_assignment(Payment, NodeMsg) of
+                {ok, Assigned} ->
+                    case store_import(PaymentKey, Assigned, NodeMsg) of
+                        ok ->
+                            Deadline =
+                                erlang:monotonic_time(millisecond) +
+                                    settlement_timeout_ms(NodeMsg),
+                            wait_for_ledger_credit(
+                                Assigned,
+                                hb_maps:get(<<"ledger-slot">>, Assigned, undefined, NodeMsg),
+                                Deadline,
+                                undefined,
+                                NodeMsg
+                            );
+                        {error, Reason} ->
+                            payment_import_error(
+                                500,
+                                <<"AO payment ledger assignment could not be recorded.">>,
+                                Reason
+                            )
+                    end;
+                {error, Reason} ->
+                    settlement_error(
+                        503,
+                        <<"AO payment Credit-Notice has no ledger assignment to prove settlement; automatic scheduling retry is disabled.">>,
+                        Payment,
+                        #{
+                            <<"import-status">> => payment_status(Payment),
+                            <<"reason">> => format_reason(Reason)
+                        },
+                        NodeMsg
+                    )
+            end
+    end.
+
+recorded_credit_status(Payment, NodeMsg) ->
+    case {
+        hb_maps:get(<<"ledger-process">>, Payment, undefined, NodeMsg),
+        hb_maps:get(<<"ledger-slot">>, Payment, undefined, NodeMsg)
+    } of
+        {Process, Slot} when is_binary(Process), is_integer(Slot) ->
+            read_ledger_credit_status(Payment, Slot, NodeMsg);
+        _ ->
+            {error, no_recorded_slot}
+    end.
+
+%% @doc Record the process and slot of the first assignment of this payment's
+%% Credit-Notice in the ledger's schedule.
+first_credit_assignment(Payment, NodeMsg) ->
+    Opts = ledger_resolve_opts(NodeMsg),
+    try
+        Notice = hb_maps:get(<<"credit-notice">>, Payment, undefined, NodeMsg),
+        NoticeID = hb_util:human_id(hb_message:id(Notice, signed, Opts)),
+        case ledger_assignment(ledger_route(Payment, NodeMsg), NoticeID, 0, Opts) of
+            {ok, Slot, Assignment} ->
+                {ok, Payment#{
+                    <<"status">> => <<"scheduled">>,
+                    <<"ledger-process">> =>
+                        hb_util:human_id(hb_ao:get(<<"process">>, Assignment, Opts)),
+                    <<"ledger-slot">> => Slot
+                }};
+            Error ->
+                Error
+        end
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end.
+
+%% @doc The first assignment of a message in the ledger's schedule, read forward
+%% from `From' one page at a time (the approach of `ledger_charge_slot/4' on
+%% the charge path).
+ledger_assignment(LedgerPath, MessageID, From, Opts) ->
+    SchedulePath =
+        <<(normalize_route(LedgerPath))/binary, "/schedule&from=",
+            (hb_util:bin(From))/binary>>,
+    try hb_ao:resolve(#{ <<"path">> => SchedulePath }, Opts) of
+        {ok, Schedule} ->
+            Assignments = hb_ao:get(<<"assignments">>, Schedule, #{}, Opts),
+            Page = lists:sort([
+                {Slot, Key}
+             || Key <- hb_maps:keys(Assignments, Opts),
+                Slot <- [assignment_slot(Key)],
+                Slot =/= undefined
+            ]),
+            case [
+                {Slot, Assignment}
+             || {Slot, Key} <- Page,
+                Assignment <- [hb_ao:get(Key, Assignments, Opts)],
+                assignment_body_id(Assignment, Opts) =:= MessageID
+            ] of
+                [{Slot, Assignment} | _] ->
+                    {ok, Slot, Assignment};
+                [] when Page =:= [] ->
+                    {error, {not_scheduled, MessageID}};
+                [] ->
+                    {LastSlot, _} = lists:last(Page),
+                    ledger_assignment(LedgerPath, MessageID, LastSlot + 1, Opts)
+            end;
+        Other ->
+            {error, {ledger_schedule_unavailable, Other}}
+    catch
+        Class:Reason -> {error, {ledger_schedule_unavailable, {Class, Reason}}}
+    end.
+
+assignment_slot(Key) ->
+    try hb_util:int(Key) of
+        Slot when Slot >= 0 -> Slot;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
+assignment_body_id(Assignment, Opts) ->
+    try hb_util:human_id(
+        hb_message:id(hb_ao:get(<<"body">>, Assignment, Opts), signed, Opts)
+    )
+    catch
+        _:_ -> undefined
+    end.
+
+wait_for_ledger_credit(Payment, Slot, Deadline, _LastSeen, NodeMsg) ->
+    case read_ledger_credit_status(Payment, Slot, NodeMsg) of
+        {ok, <<"ok">>} ->
+            {ok, Payment#{ <<"status">> => <<"imported">> }};
+        {ok, LedgerStatus} ->
+            settlement_error(
+                502,
+                <<"Local ledger did not apply the AO payment Credit-Notice; automatic scheduling retry is disabled.">>,
                 Payment,
-                BeforeBalance,
-                ExpectedBalance,
-                Deadline,
-                {balance, Balance},
+                #{
+                    <<"ledger-slot">> => Slot,
+                    <<"ledger-status">> => format_reason(LedgerStatus)
+                },
                 NodeMsg
             );
         {error, #{ <<"body">> := <<"Local payment ledger computation failed.">> }} =
                 Failure ->
             Failure;
         {error, Error} ->
-            wait_or_timeout(
-                Payment,
-                BeforeBalance,
-                ExpectedBalance,
-                Deadline,
-                {error, Error},
-                NodeMsg
-            )
+            wait_or_timeout(Payment, Slot, Deadline, {error, Error}, NodeMsg)
     end.
 
-wait_or_timeout(Payment, BeforeBalance, ExpectedBalance, Deadline, LastSeen, NodeMsg) ->
+wait_or_timeout(Payment, Slot, Deadline, LastSeen, NodeMsg) ->
     Now = erlang:monotonic_time(millisecond),
     case Now >= Deadline of
         true ->
-            settlement_timeout_error(
-                Payment,
-                BeforeBalance,
-                ExpectedBalance,
-                LastSeen,
-                NodeMsg
-            );
+            settlement_timeout_error(Payment, Slot, LastSeen, NodeMsg);
         false ->
             timer:sleep(erlang:min(settlement_poll_ms(NodeMsg), Deadline - Now)),
-            wait_for_ledger_credit(
-                Payment,
-                BeforeBalance,
-                ExpectedBalance,
-                Deadline,
-                LastSeen,
-                NodeMsg
-            )
+            wait_for_ledger_credit(Payment, Slot, Deadline, LastSeen, NodeMsg)
+    end.
+
+%% @doc Read the result status of the process that assigned this payment's
+%% Credit-Notice, at its slot, as `verify' reads the AO token's result for its
+%% transfer.
+read_ledger_credit_status(Payment, Slot, NodeMsg) ->
+    Process = hb_maps:get(<<"ledger-process">>, Payment, undefined, NodeMsg),
+    StatusPath =
+        <<"/", Process/binary, "~process@1.0/compute&slot=",
+            (hb_util:bin(Slot))/binary, "/results/status">>,
+    case hb_ao:resolve(#{ <<"path">> => StatusPath }, ledger_resolve_opts(NodeMsg)) of
+        {ok, LedgerStatus} -> {ok, LedgerStatus};
+        {_, Reason} -> {error, Reason}
     end.
 
 read_ledger_balance(Payment, NodeMsg) ->
@@ -2304,24 +2420,31 @@ payment_import_error(Status, Body, Reason) ->
         <<"reason">> => format_reason(Reason)
     }}.
 
-settlement_timeout_error(Payment, BeforeBalance, ExpectedBalance, LastSeen, NodeMsg) ->
-    Timeout = settlement_timeout_ms(NodeMsg),
-    Error = #{
-        <<"status">> => 503,
-        <<"body">> =>
-            <<"AO payment import did not settle before timeout; automatic scheduling retry is disabled.">>,
-        <<"balance-before">> => BeforeBalance,
-        <<"expected-balance">> => ExpectedBalance,
-        <<"timeout-ms">> => Timeout,
+settlement_timeout_error(Payment, Slot, LastSeen, NodeMsg) ->
+    settlement_error(
+        503,
+        <<"AO payment import did not settle before timeout; automatic scheduling retry is disabled.">>,
+        Payment,
+        annotate_last_seen(
+            #{
+                <<"ledger-slot">> => Slot,
+                <<"timeout-ms">> => settlement_timeout_ms(NodeMsg)
+            },
+            LastSeen
+        ),
+        NodeMsg
+    ).
+
+settlement_error(Status, Body, Payment, Details, NodeMsg) ->
+    {error, Details#{
+        <<"status">> => Status,
+        <<"body">> => Body,
         <<"recipient">> => hb_maps:get(<<"recipient">>, Payment, undefined, NodeMsg),
         <<"message-id">> => hb_maps:get(<<"message-id">>, Payment, undefined, NodeMsg)
-    },
-    {error, annotate_last_seen(Error, LastSeen)}.
+    }}.
 
 annotate_last_seen(Error, undefined) ->
     Error;
-annotate_last_seen(Error, {balance, Balance}) ->
-    Error#{ <<"last-balance">> => Balance };
 annotate_last_seen(Error, {error, {error, LastError}}) ->
     Error#{
         <<"last-error">> =>
@@ -4702,6 +4825,230 @@ import_record_survives_fresh_options_test() ->
     ?assertEqual(ok, store_import(Key, Payment, Opts)),
     ?assertEqual({ok, Payment}, load_import(Key, Opts)).
 
+%% Mock AO state endpoint serving `Transfers' (slot => {MessageID, Sender,
+%% Quantity}) as matching schedule and Debit/Credit-Notice results.
+ingest_mainnet_mock(Deposit, Transfers) ->
+    hb_mock_server:start([{"/[...]", mainnet, fun(Req) ->
+        Path = maps:get(<<"path">>, Req, <<>>),
+        case binary:match(Path, <<"/schedule">>) of
+            nomatch ->
+                [_, Rest] = binary:split(Path, <<"compute&slot=">>),
+                [Slot | _] = binary:split(Rest, <<"/">>),
+                {_ID, Sender, Qty} = maps:get(Slot, Transfers),
+                {200, hb_json:encode(#{ <<"raw">> => #{ <<"Messages">> => [
+                    #{ <<"Target">> => Sender, <<"Tags">> => [
+                        tag(<<"Action">>, <<"Debit-Notice">>),
+                        tag(<<"Recipient">>, Deposit), tag(<<"Quantity">>, Qty)] },
+                    #{ <<"Target">> => Deposit, <<"Tags">> => [
+                        tag(<<"Action">>, <<"Credit-Notice">>),
+                        tag(<<"Sender">>, Sender), tag(<<"Quantity">>, Qty)] }
+                ]}})};
+            _ ->
+                Query = maps:from_list(
+                    uri_string:dissect_query(maps:get(<<"qs">>, Req, <<>>))),
+                Slot = maps:get(<<"from">>, Query),
+                {ID, _Sender, Qty} = maps:get(Slot, Transfers),
+                {200, hb_json:encode(#{ <<"edges">> => [#{ <<"node">> => #{
+                    <<"message">> => #{ <<"Id">> => ID, <<"Tags">> => [
+                        tag(<<"Action">>, <<"Transfer">>),
+                        tag(<<"Recipient">>, Deposit), tag(<<"Quantity">>, Qty)] },
+                    <<"assignment">> => #{ <<"Tags">> => [tag(<<"Nonce">>, Slot)] }
+                }}]})}
+        end
+    end}]).
+
+%% A local node whose hyper-token ledger accepts node-signed Credit-Notices
+%% from the configured token (`Root' omits the token, so it rejects them).
+ingest_e2e_fixture(Transfers, InitialBalance, Root) ->
+    {ok, _} = application:ensure_all_started(inets),
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"ingest-e2e">>),
+    hb_store:start(Store),
+    Wallet = ar_wallet:new(),
+    Node = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    Token = hb_util:encode(crypto:strong_rand_bytes(32)),
+    {ok, MockURL, Mock} = ingest_mainnet_mock(Node, Transfers),
+    Name = <<"ingest-ledger-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+    {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+    Ledger = maps:merge(#{
+        <<"device">> => <<"process@1.0">>,
+        <<"execution-device">> => <<"lua@5.3a">>,
+        <<"scheduler-device">> => <<"scheduler@1.0">>,
+        <<"module">> => [#{ <<"content-type">> => <<"text/x-lua">>,
+            <<"name">> => <<"token.lua">>, <<"body">> => TokenScript }],
+        <<"balance">> => InitialBalance,
+        <<"admin">> => Node
+    }, case Root of true -> #{}; false -> #{ <<"token">> => Token } end),
+    URL = hb_http_server:start_node(#{
+        store => Store, <<"store">> => Store,
+        priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+        <<"operator">> => Node, <<"port">> => 0,
+        <<"ao-payment-token">> => Token,
+        <<"ao-payment-deposit-address">> => Node,
+        <<"ao-payment-ledger-path">> => <<"/~node-process@1.0/", Name/binary>>,
+        <<"ao-payment-mainnet-url">> => MockURL,
+        <<"ao-payment-settlement-timeout-ms">> => 3000,
+        <<"ao-payment-settlement-poll-ms">> => 50,
+        <<"node-processes">> => #{ Name => Ledger }
+    }),
+    Opts0 = (hb_http_server:get_opts())#{
+        <<"ao-payment-node">> => strip_trailing_slash(URL) },
+    {ok, LedgerMsg} =
+        hb_ao:resolve(#{ <<"device">> => <<"node-process@1.0">> }, Name, Opts0),
+    LedgerID = hb_util:human_id(hb_message:id(LedgerMsg, signed, Opts0)),
+    {Opts0#{ <<"ao-payment-ledger">> => LedgerID }, Mock}.
+
+ingest_request(ID, Slot, Sender) ->
+    #{ <<"message-id">> => ID, <<"slot">> => Slot, <<"sender">> => Sender,
+        <<"quantity">> => <<"25">> }.
+
+ingest_ledger_balance(Opts, Account) ->
+    read_p4_ledger_balance_at(configured_ledger_path(Opts), Account, Opts).
+
+ingest_imports_verified_transfer_once_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(
+            #{ <<"7">> => {ID, Alice, <<"25">>} }, #{ <<"seed">> => 1 }, false),
+        try
+            ?assertMatch({ok, #{ <<"status">> := <<"imported">>,
+                <<"recipient">> := Alice, <<"quantity">> := <<"25">> }},
+                ingest(#{}, ingest_request(ID, <<"7">>, Alice), Opts)),
+            ?assertMatch({ok, #{ <<"status">> := <<"already-imported">> }},
+                ingest(#{}, ingest_request(ID, <<"7">>, Alice), Opts)),
+            ?assertEqual({ok, 25}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A Credit-Notice whose schedule POST was refused is never marked imported,
+%% even after another transfer raises the recipient's balance by the same
+%% amount.
+ingest_unscheduled_credit_is_never_marked_imported_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID1 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID2 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(#{
+            <<"7">> => {ID1, Alice, <<"25">>},
+            <<"8">> => {ID2, Alice, <<"25">>}
+        }, #{ <<"seed">> => 1 }, false),
+        try
+            Refused = Opts#{ <<"ao-payment-node">> => <<"http://127.0.0.1:1">> },
+            ?assertMatch({error, #{ <<"status">> := 502 }},
+                ingest(#{}, ingest_request(ID1, <<"7">>, Alice), Refused)),
+            ?assertMatch({ok, #{ <<"status">> := <<"imported">> }},
+                ingest(#{}, ingest_request(ID2, <<"8">>, Alice), Opts)),
+            ?assertMatch({error, #{ <<"status">> := 503 }},
+                ingest(#{}, ingest_request(ID1, <<"7">>, Alice), Opts)),
+            Key = payment_key(#{
+                <<"token">> => maps:get(<<"ao-payment-token">>, Opts),
+                <<"message-id">> => ID1 }),
+            ?assertMatch({ok, #{ <<"status">> := <<"prepared">> }},
+                load_import(Key, Opts)),
+            ?assertEqual({ok, 25}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A Credit-Notice the ledger credited settles although the schedule reply was
+%% lost (the record is still prepared) or never recorded (a scheduled record
+%% from before slots were stored): its first assignment in the ledger's
+%% schedule proves it.
+ingest_settles_credit_whose_schedule_reply_was_lost_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID1 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID2 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(#{
+            <<"7">> => {ID1, Alice, <<"25">>},
+            <<"8">> => {ID2, Alice, <<"25">>}
+        }, #{ <<"seed">> => 1 }, false),
+        try
+            [begin
+                Req = ingest_request(ID, Slot, Alice),
+                {ok, Payment} = verify(#{}, Req, Opts),
+                Key = payment_key(Payment),
+                {ok, Pending} = prepare_payment_import(Payment, Opts),
+                ok = store_import(Key, Pending#{ <<"status">> => Status }, Opts),
+                {ok, _LostReply} = schedule_credit_notice(Pending, Opts),
+                ?assertMatch({ok, #{ <<"status">> := <<"imported">>,
+                    <<"ledger-slot">> := _ }}, ingest(#{}, Req, Opts)),
+                ?assertMatch({ok, #{ <<"status">> := <<"already-imported">> }},
+                    ingest(#{}, Req, Opts))
+            end || {ID, Slot, Status} <- [
+                {ID1, <<"7">>, <<"prepared">>},
+                {ID2, <<"8">>, <<"scheduled">>}
+            ]],
+            ?assertEqual({ok, 50}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A Credit-Notice that the ledger applied settles even when the recipient is
+%% debited between the import's balance read and its settlement.
+ingest_landed_credit_settles_despite_concurrent_debit_test_() ->
+    {timeout, 60, fun() ->
+        AliceWallet = ar_wallet:new(),
+        Alice = hb_util:human_id(ar_wallet:to_address(AliceWallet)),
+        ID = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(
+            #{ <<"7">> => {ID, Alice, <<"25">>} }, #{ Alice => 100 }, false),
+        try
+            Req = ingest_request(ID, <<"7">>, Alice),
+            {ok, Payment} = verify(#{}, Req, Opts),
+            Key = payment_key(Payment),
+            {ok, Pending} = prepare_payment_import(Payment, Opts),
+            ok = store_import(Key, Pending, Opts),
+            Debit = hb_message:commit(#{
+                <<"path">> => <<"transfer">>, <<"quantity">> => 2,
+                <<"recipient">> => hb_util:encode(crypto:strong_rand_bytes(32))
+            }, #{ <<"priv-wallet">> => AliceWallet }),
+            {ok, _} = hb_http:post(maps:get(<<"ao-payment-node">>, Opts),
+                hb_message:commit(#{
+                    <<"path">> => <<(configured_ledger_path(Opts))/binary, "/schedule">>,
+                    <<"body">> => Debit
+                }, #{ <<"priv-wallet">> => maps:get(<<"priv-wallet">>, Opts) }), #{}),
+            ?assertMatch({ok, #{ <<"status">> := <<"imported">> }},
+                schedule_new_import(Key, Pending, Opts)),
+            ?assertMatch({ok, #{ <<"status">> := <<"already-imported">> }},
+                ingest(#{}, Req, Opts)),
+            ?assertEqual({ok, 123}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A Credit-Notice targeted at a process other than the ledger (a wrong
+%% `ao-payment-ledger') is never settled by the ledger's result at that slot.
+ingest_credit_on_another_process_is_not_imported_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(
+            #{ <<"7">> => {ID, Alice, <<"25">>} }, #{ <<"seed">> => 1 }, false),
+        try
+            Wrong = Opts#{ <<"ao-payment-ledger">> =>
+                hb_util:encode(crypto:strong_rand_bytes(32)) },
+            ?assertMatch({error, _},
+                ingest(#{}, ingest_request(ID, <<"7">>, Alice), Wrong)),
+            ?assertEqual({ok, 0}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A Credit-Notice that the ledger computed but did not apply is reported as
+%% such and never marked imported.
+ingest_rejected_credit_is_not_imported_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(
+            #{ <<"7">> => {ID, Alice, <<"25">>} }, #{ <<"seed">> => 1 }, true),
+        try
+            Res = ingest(#{}, ingest_request(ID, <<"7">>, Alice), Opts),
+            ?assertNotMatch({ok, _}, Res),
+            ?assertMatch({error, #{ <<"status">> := 502,
+                <<"ledger-status">> := <<"error">> }}, Res),
+            ?assertEqual({ok, 0}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
 auto_withdraw_configuration_fails_before_local_charge_test() ->
     ?assertMatch(
         {error, #{
@@ -5325,19 +5672,9 @@ ledger_read_failure_is_a_clean_error_test_() ->
             ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
                 read_ledger_balance_at(Ledger, Payer, Opts)),
             ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
-                read_p4_ledger_balance_at(Ledger, Payer, Opts)),
-            % Import settlement reports the failure at once instead of
-            % polling the failed ledger until the settlement timeout.
-            {Micros, Settled} = timer:tc(fun() ->
-                await_imported_payment(
-                    #{ <<"ledger-path">> => Ledger, <<"recipient">> => Payer,
-                        <<"quantity">> => <<"1">>, <<"balance-before">> => 0 },
-                    Opts#{ <<"ao-payment-settlement-timeout-ms">> => 30000 }
-                )
-            end),
-            ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
-                Settled),
-            ?assert(Micros < 15000000)
+                read_p4_ledger_balance_at(Ledger, Payer, Opts))
+            % Import settlement no longer reads balances: its prompt report of
+            % a failed ledger is ingest_on_failed_ledger_reports_at_once_test_.
         after hb_mock_server:stop(Mock) end
     end}.
 
