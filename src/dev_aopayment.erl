@@ -1602,9 +1602,25 @@ credit_to_payment(CreditMsg, Expected, NodeMsg) ->
     Recipient =
         case tag_value(Tags, <<"X-HB-Recipient">>, NodeMsg) of
             undefined -> Sender;
-            ForwardedRecipient -> ForwardedRecipient
+            ForwardedRecipient ->
+                %% Credit the normalised address that P4 reads for this
+                %% account, and refuse anything that is not an address.
+                Account = normalize_target(ForwardedRecipient),
+                case hb_util:is_human_id(Account) of
+                    true -> Account;
+                    false -> invalid
+                end
         end,
-    case RequestedRecipient =:= undefined orelse RequestedRecipient =:= Recipient of
+    case RequestedRecipient =:= undefined orelse
+            normalize_target(RequestedRecipient) =:= Recipient of
+        _ when Recipient =:= invalid ->
+            {error, #{
+                <<"status">> => 400,
+                <<"body">> =>
+                    <<"AO Credit-Notice X-HB-Recipient is not an Arweave address.">>,
+                <<"tag">> => <<"X-HB-Recipient">>,
+                <<"recipient">> => tag_value(Tags, <<"X-HB-Recipient">>, NodeMsg)
+            }};
         true ->
             {ok, #{
                 <<"token">> => hb_maps:get(<<"token">>, Expected, undefined, NodeMsg),
@@ -3190,20 +3206,162 @@ credit_to_payment_uses_sender_without_forwarded_recipient_test() ->
     ).
 
 credit_to_payment_respects_forwarded_recipient_test() ->
-    Expected = payment_expected(<<"local-recipient">>),
-    Credit = credit_notice([tag(<<"X-HB-Recipient">>, <<"local-recipient">>)]),
+    Recipient = hb_util:encode(crypto:strong_rand_bytes(32)),
+    Expected = payment_expected(Recipient),
+    Credit = credit_notice([tag(<<"X-HB-Recipient">>, Recipient)]),
     ?assertMatch(
-        {ok, #{ <<"recipient">> := <<"local-recipient">> }},
+        {ok, #{ <<"recipient">> := Recipient }},
         credit_to_payment(Credit, Expected, #{})
     ).
 
 credit_to_payment_rejects_requested_recipient_mismatch_test() ->
-    Expected = payment_expected(<<"local-recipient">>),
-    Credit = credit_notice([tag(<<"X-HB-Recipient">>, <<"other-recipient">>)]),
+    Expected = payment_expected(hb_util:encode(crypto:strong_rand_bytes(32))),
+    Credit = credit_notice([
+        tag(<<"X-HB-Recipient">>, hb_util:encode(crypto:strong_rand_bytes(32)))
+    ]),
     ?assertMatch(
-        {error, #{ <<"status">> := 400 }},
+        {error, #{
+            <<"status">> := 400,
+            <<"body">> := <<"Requested recipient does not match AO Credit-Notice.">>
+        }},
         credit_to_payment(Credit, Expected, #{})
     ).
+
+%% A forwarded X-HB-Recipient in a committer form (an address, a did:ar URI,
+%% or the uri-did-ar label of hb_message:signers) is credited to the normalised
+%% address that P4 reads. Any other value is refused, naming the tag, before
+%% anything is stored or scheduled.
+import_recipient_is_normalised_or_refused_test() ->
+    A = hb_util:encode(crypto:strong_rand_bytes(32)),
+    lists:foreach(
+        fun(Form) ->
+            ?assertEqual(A, normalize_target(Form)),
+            ?assertMatch(
+                {ok, #{ <<"recipient">> := A }},
+                credit_to_payment(
+                    credit_notice([tag(<<"X-HB-Recipient">>, Form)]),
+                    payment_expected(undefined),
+                    #{}
+                )
+            )
+        end,
+        [A, <<"did:ar:", A/binary>>, hb_committer:uri(A)]
+    ),
+    lists:foreach(
+        fun(Bad) ->
+            ?assertMatch(
+                {error, #{
+                    <<"status">> := 400,
+                    <<"tag">> := <<"X-HB-Recipient">>
+                }},
+                credit_to_payment(
+                    credit_notice([tag(<<"X-HB-Recipient">>, Bad)]),
+                    payment_expected(undefined),
+                    #{}
+                )
+            )
+        end,
+        [<<" ", A/binary>>, <<"local-recipient">>, <<>>]
+    ).
+
+%% The imported recipient is used inside the ledger read path, so a value that
+%% carries path syntax is refused before it is used anywhere.
+import_recipient_rejects_path_syntax_test() ->
+    lists:foreach(
+        fun(Bad) ->
+            ?assertMatch(
+                {error, #{
+                    <<"status">> := 400,
+                    <<"tag">> := <<"X-HB-Recipient">>
+                }},
+                credit_to_payment(
+                    credit_notice([tag(<<"X-HB-Recipient">>, Bad)]),
+                    payment_expected(undefined),
+                    #{}
+                )
+            )
+        end,
+        [<<"a/b">>, <<"x/(/~meta@1.0/info/address)">>, <<"x~meta@1.0">>,
+            <<"x&k=v">>]
+    ).
+
+%% End to end: a verified AO transfer whose Credit-Notice forwards
+%% X-HB-Recipient=did:ar:<A> is imported and credited to A, the account P4
+%% reads, instead of being stranded under the did:ar string.
+import_did_ar_recipient_credits_p4_account_test_() ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(inets),
+        Store = hb_test_utils:test_store(hb_store_volatile, <<"did-ar-recipient">>),
+        hb_store:start(Store),
+        Wallet = ar_wallet:new(),
+        Node = hb_util:human_id(ar_wallet:to_address(Wallet)),
+        [Token, Sender, A, ID] =
+            [hb_util:encode(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 4)],
+        Q = <<"25">>,
+        Result = #{ <<"raw">> => #{ <<"Messages">> => [
+            #{ <<"Target">> => Sender, <<"Tags">> => [
+                tag(<<"Action">>, <<"Debit-Notice">>),
+                tag(<<"Recipient">>, Node), tag(<<"Quantity">>, Q)] },
+            #{ <<"Target">> => Node, <<"Tags">> => [
+                tag(<<"Action">>, <<"Credit-Notice">>),
+                tag(<<"Sender">>, Sender), tag(<<"Quantity">>, Q),
+                tag(<<"X-HB-Recipient">>, <<"did:ar:", A/binary>>)] }
+        ]}},
+        Schedule = #{ <<"edges">> => [#{ <<"node">> => #{
+            <<"message">> => #{ <<"Id">> => ID, <<"Tags">> => [
+                tag(<<"Action">>, <<"Transfer">>),
+                tag(<<"Recipient">>, Node), tag(<<"Quantity">>, Q)] },
+            <<"assignment">> => #{ <<"Tags">> => [tag(<<"Nonce">>, <<"7">>)] }
+        }}]},
+        {ok, MockURL, Mock} = hb_mock_server:start([{"/[...]", mainnet,
+            fun(Req) ->
+                case binary:match(maps:get(<<"path">>, Req, <<>>), <<"/schedule">>) of
+                    nomatch -> {200, hb_json:encode(Result)};
+                    _ -> {200, hb_json:encode(Schedule)}
+                end
+            end}]),
+        Name = <<"did-ar-ledger-",
+            (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+        LedgerPath = <<"/~node-process@1.0/", Name/binary>>,
+        HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+        {ok, Script} =
+            file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+        URL = hb_http_server:start_node(#{
+            store => Store, <<"store">> => Store,
+            priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+            <<"operator">> => Node, <<"port">> => 0,
+            <<"ao-payment-token">> => Token,
+            <<"ao-payment-deposit-address">> => Node,
+            <<"ao-payment-ledger-path">> => LedgerPath,
+            <<"ao-payment-mainnet-url">> => MockURL,
+            <<"ao-payment-settlement-timeout-ms">> => 3000,
+            <<"ao-payment-settlement-poll-ms">> => 50,
+            <<"node-processes">> => #{ Name => #{
+                <<"device">> => <<"process@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"module">> => [#{ <<"content-type">> => <<"text/x-lua">>,
+                    <<"name">> => <<"token.lua">>, <<"body">> => Script }],
+                <<"balance">> => #{ <<"seed">> => 1 },
+                <<"admin">> => Node,
+                <<"token">> => Token
+            }}
+        }),
+        Opts0 = (hb_http_server:get_opts())#{
+            <<"ao-payment-node">> => strip_trailing_slash(URL) },
+        try
+            {ok, LedgerMsg} = hb_ao:resolve(
+                #{ <<"device">> => <<"node-process@1.0">> }, Name, Opts0),
+            Opts = Opts0#{ <<"ao-payment-ledger">> =>
+                hb_util:human_id(hb_message:id(LedgerMsg, signed, Opts0)) },
+            ?assertMatch(
+                {ok, #{ <<"status">> := <<"imported">>, <<"recipient">> := A }},
+                ingest(#{}, #{ <<"message-id">> => ID, <<"slot">> => <<"7">>,
+                    <<"sender">> => Sender, <<"quantity">> => Q }, Opts)
+            ),
+            ?assertEqual({ok, 25}, read_p4_ledger_balance_at(LedgerPath, A, Opts))
+        after hb_mock_server:stop(Mock) end
+    end}.
 
 read_ledger_balance_requires_recipient_test() ->
     ?assertMatch(
