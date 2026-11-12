@@ -1191,8 +1191,7 @@ derive_ledger_id(undefined, _NodeMsg) ->
     {error, missing_ledger_path};
 derive_ledger_id(LedgerPath, NodeMsg) ->
     try
-        <<"/", NamedPath/binary>> = normalize_route(LedgerPath),
-        [LedgerName, _Device] = binary:split(NamedPath, <<"~">>),
+        LedgerName = ledger_process_name(normalize_route(LedgerPath)),
         Opts = ledger_resolve_opts(NodeMsg),
         case hb_ao:resolve(
             #{ <<"device">> => <<"node-process@1.0">> },
@@ -1207,6 +1206,14 @@ derive_ledger_id(LedgerPath, NodeMsg) ->
     catch
         Class:CatchReason -> {error, {Class, CatchReason}}
     end.
+
+%% @doc The node process name in a ledger route, in the README form
+%% `/~node-process@1.0/<name>' or the `/<name>~node-process@1.0' form.
+ledger_process_name(<<"/~node-process@1.0/", LedgerName/binary>>) ->
+    LedgerName;
+ledger_process_name(<<"/", NamedPath/binary>>) ->
+    [LedgerName, _Device] = binary:split(NamedPath, <<"~">>),
+    LedgerName.
 
 request_scope_matches(Key, Expected, Req) ->
     case direct_get(Key, Req) of
@@ -2496,6 +2503,40 @@ configured_payment_scope_rejects_request_override_test() ->
             Opts
         )
     ).
+
+%% Both ledger route forms name the same node process: the README form
+%% `/~node-process@1.0/<name>' and the shipped `/<name>~node-process@1.0'.
+derive_ledger_id_accepts_documented_and_shipped_paths_test_() ->
+    {timeout, 30, fun() ->
+        Store = hb_test_utils:test_store(hb_store_volatile, <<"ledger-id">>),
+        hb_store:start(Store),
+        Wallet = ar_wallet:new(),
+        Name = <<"ledger-id-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+        Opts = #{
+            store => Store, <<"store">> => Store,
+            priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+            <<"node-processes">> => #{ Name => #{
+                <<"device">> => <<"process@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"module">> => #{ <<"content-type">> => <<"text/x-lua">>,
+                    <<"body">> => <<"function compute(base) return \"ok\", base end">> }
+            }}
+        },
+        {ok, Ledger} =
+            hb_ao:resolve(#{ <<"device">> => <<"node-process@1.0">> }, Name, Opts),
+        ID = hb_util:human_id(hb_message:id(Ledger, signed, Opts)),
+        Documented = <<"/~node-process@1.0/", Name/binary>>,
+        Shipped = <<"/", Name/binary, "~node-process@1.0">>,
+        ?assertEqual({ok, ID}, derive_ledger_id(Shipped, Opts)),
+        ?assertEqual({ok, ID}, derive_ledger_id(Documented, Opts)),
+        Deposit = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ?assertMatch({ok, _, ID, Deposit, Documented},
+            configured_payment_scope(#{}, Opts#{
+                <<"ao-payment-deposit-address">> => Deposit,
+                <<"ao-payment-ledger-path">> => Documented
+            }))
+    end}.
 
 verify_rejects_self_transfer_and_non_positive_quantity_before_fetch_test() ->
     Deposit = hb_util:encode(crypto:strong_rand_bytes(32)),
