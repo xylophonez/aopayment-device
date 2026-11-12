@@ -62,7 +62,8 @@ Behavior:
 - when `ao-payment-reservation-amount` is positive and the nested request has
   exactly one verified signer, atomically reserves that amount under the
   request's signed ID;
-- subtracts other active reservations from the available balance.
+- subtracts other active reservations from the available balance, after
+  releasing unconsumed ones that are expired or whose request process ended.
 
 Signer derivation uses `hb_message:signers/2` on the AO message, following the
 same source of truth as `simple-pay@1.0`; it does not derive payer identity from

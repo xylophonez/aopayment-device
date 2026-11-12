@@ -11,8 +11,10 @@ For paid inference it also provides durable per-request admission
 reservations. Admission reserves the lesser of available credit and the configured
 cap, returning that numeric amount for P4 to compare with its quote before
 execution. The P4 response hook consumes the matching reservation exactly once.
-Unused reservations, including rejected over-price requests, expire after the
-configured TTL. This source revision requires a new package/pin before release.
+A reservation whose request process has ended without a charge, such as a
+rejected over-price request, is released at the payer's next admission or
+charge; any other unused reservation expires after the configured TTL. This
+source revision requires a new package/pin before release.
 
 ## Compatibility
 

@@ -829,6 +829,7 @@ reserve_request(Base, Account, Key, Available, State, StateChanged, NodeMsg) ->
                     Entry = #{
                         <<"status">> => <<"reserved">>,
                         <<"amount">> => Amount,
+                        <<"owner">> => list_to_binary(pid_to_list(self())),
                         <<"created-at">> => Now,
                         <<"expires-at">> => Now + reservation_ttl_ms(NodeMsg)
                     },
@@ -1117,17 +1118,30 @@ reserved_total(State) ->
         State
     ).
 
+%% @doc Release holds that can no longer be charged: expired ones, and ones
+%% whose admitting process has exited. p4 admits and charges a request in the
+%% same request process, so a hold outlives that process only when p4 refused
+%% the request or it ended without a charge.
 prune_expired_reservations(State) ->
     Now = erlang:system_time(millisecond),
     NewState = maps:filter(
         fun(_Key, Entry) ->
             Status = hb_maps:get(<<"status">>, Entry, undefined, #{}),
             Expires = hb_maps:get(<<"expires-at">>, Entry, 0, #{}),
-            Status =/= <<"reserved">> orelse Expires > Now
+            Status =/= <<"reserved">> orelse
+                (Expires > Now andalso hold_owner_alive(Entry))
         end,
         State
     ),
     {NewState, NewState =/= State}.
+
+%% A hold without a readable owner is kept until it expires.
+hold_owner_alive(#{ <<"owner">> := Owner }) when is_binary(Owner) ->
+    try is_process_alive(list_to_pid(binary_to_list(Owner)))
+    catch _:_ -> true
+    end;
+hold_owner_alive(_Entry) ->
+    true.
 
 maybe_store_pruned_reservations(Account, State, Changed, Result, NodeMsg) ->
     case persist_pruned_reservations(Account, State, Changed, NodeMsg) of
@@ -3668,7 +3682,7 @@ reservation_serializes_concurrent_admission_and_persists_test() ->
     ],
     Parent = self(),
     Ref = make_ref(),
-    [
+    Workers = [
         spawn(fun() ->
             Result = with_account_lock(
                 LedgerPath,
@@ -3683,7 +3697,9 @@ reservation_serializes_concurrent_admission_and_persists_test() ->
                     )
                 end
             ),
-            Parent ! {Ref, Result}
+            Parent ! {Ref, Result},
+            %% Stay in flight, as an admitted request does until its charge.
+            receive {Ref, done} -> ok end
         end)
      || Request <- Requests
     ],
@@ -3692,7 +3708,8 @@ reservation_serializes_concurrent_admission_and_persists_test() ->
     ?assertEqual(3, length([ok || {ok, 0} <- Results])),
     RestartOpts = maps:without([ao_payment_imports, <<"ao-payment-imports">>], Opts),
     {ok, Persisted} = load_reservations(Account, RestartOpts),
-    ?assertEqual(2100, reserved_total(Persisted)).
+    ?assertEqual(2100, reserved_total(Persisted)),
+    [Worker ! {Ref, done} || Worker <- Workers].
 
 charging_record_persists_exact_signed_charge_test() ->
     Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-charging">>),
@@ -4009,6 +4026,139 @@ stale_charging_quantity_bounds_a_later_over_hold_charge_test_() ->
             Charge(First, 15)
         ),
         ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+    end}.
+
+%% A request p4 refuses (quote above its hold) never runs, so it must not keep
+%% a hold: the payer's next, affordable request is admitted and charged.
+rejected_admission_releases_its_hold_test_() ->
+    {timeout, 90, fun() ->
+        Processor = p4_ledger_processor(<<"simple-pay@1.0">>),
+        Extra = #{
+            <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor },
+            <<"router-opts">> => #{ <<"offered">> => [
+                #{ <<"template">> => <<"//big">>, <<"price">> => 60 },
+                #{ <<"template">> => <<"//small">>, <<"price">> => 10 }
+            ]}
+        },
+        #{ node := Node, opts := Opts, ledger := Ledger, host := Host,
+            payer := Payer, payer_wallet := PayerWallet } = p4_ledger_node(50, 100, Extra),
+        Big = hb_message:commit(
+            #{ <<"path">> => <<"//big">>, <<"big">> => <<"big">> },
+            #{ <<"priv-wallet">> => PayerWallet }
+        ),
+        {error, Denied} = hb_http:get(Node, Big, #{}),
+        ?assertEqual(402, hb_maps:get(<<"status">>, Denied, undefined, #{})),
+        ?assertEqual({ok, 50}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        %% Wait until the refused request's handler has exited.
+        hb_util:wait_until(
+            fun() ->
+                {ok, Holds} = load_reservations(Payer, Opts),
+                lists:all(
+                    fun(#{ <<"owner">> := Owner }) ->
+                            not is_process_alive(list_to_pid(binary_to_list(Owner)));
+                       (_) ->
+                            true
+                    end,
+                    maps:values(Holds)
+                )
+            end,
+            5000
+        ),
+        Small = hb_message:commit(
+            #{ <<"path">> => <<"//small">>, <<"small">> => <<"small-ok">> },
+            #{ <<"priv-wallet">> => PayerWallet }
+        ),
+        ?assertEqual({ok, <<"small-ok">>}, hb_http:get(Node, Small, #{})),
+        ?assertEqual({ok, 40}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 10}, read_p4_ledger_balance_at(Ledger, Host, Opts))
+    end}.
+
+%% Admission and its response charge run in one request process, so a hold
+%% whose process has exited can no longer be charged and is released at the
+%% next admission. A hold whose request is still running is never released.
+finished_request_hold_is_released_and_live_hold_kept_test() ->
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-finished-hold">>),
+    hb_store:start(Store),
+    Wallet = ar_wallet:new(),
+    Account = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    Opts = #{
+        store => Store,
+        <<"store">> => Store,
+        <<"ao-payment-ledger-path">> => <<"/~node-process@1.0/finished-hold-ledger">>,
+        <<"ao-payment-reservation-amount">> => 30
+    },
+    [Live, Refused, Next] = [
+        hb_message:commit(
+            #{ <<"path">> => <<"/paid">>, <<"nonce">> => N },
+            #{ <<"priv-wallet">> => Wallet }
+        )
+     || N <- [1, 2, 3]
+    ],
+    Reserve = fun(Request) ->
+        reserve_balance(
+            #{}, Account, 50,
+            #{ <<"target">> => Account, <<"request">> => Request },
+            Opts
+        )
+    end,
+    %% This test process stands for a request that is still running.
+    ?assertEqual({ok, 30}, Reserve(Live)),
+    %% A refused request: its process reserved the remaining credit and ended.
+    {Pid, Ref} = spawn_monitor(fun() -> exit(Reserve(Refused)) end),
+    receive {'DOWN', Ref, process, Pid, Refusal} -> ?assertEqual({ok, 20}, Refusal) end,
+    ?assertEqual({ok, 20}, Reserve(Next)),
+    {ok, State} = load_reservations(Account, Opts),
+    ?assertEqual(
+        lists:sort([request_key(Live, Opts), request_key(Next, Opts)]),
+        lists:sort(maps:keys(State))
+    ).
+
+%% Two requests from one payer in flight at once over real HTTP: the second
+%% admission must not release the first request's live hold, and each request
+%% is charged its own price exactly once.
+concurrent_admission_keeps_in_flight_hold_test_() ->
+    {timeout, 120, fun() ->
+        Processor = p4_ledger_processor(<<"simple-pay@1.0">>),
+        Extra = #{
+            <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor },
+            <<"router-opts">> => #{ <<"offered">> => [
+                #{ <<"template">> => <<"/~test-device@1.0/delay">>, <<"price">> => 15 },
+                #{ <<"template">> => <<"//small">>, <<"price">> => 10 }
+            ]}
+        },
+        #{ node := Node, opts := Opts, ledger := Ledger, host := Host,
+            payer := Payer, payer_wallet := PayerWallet } = p4_ledger_node(50, 20, Extra),
+        Holds = fun() ->
+            {ok, State} = load_reservations(Payer, Opts),
+            lists:sort([
+                {hb_maps:get(<<"status">>, E, undefined, #{}),
+                    hb_maps:get(<<"quantity">>, E, hb_maps:get(<<"amount">>, E, 0, #{}), #{})}
+             || E <- maps:values(State)
+            ])
+        end,
+        Slow = hb_message:commit(
+            #{ <<"path">> => <<"/~test-device@1.0/delay">>, <<"duration">> => 6000 },
+            #{ <<"priv-wallet">> => PayerWallet }
+        ),
+        Parent = self(),
+        spawn(fun() -> Parent ! {slow_done, hb_http:get(Node, Slow, #{})} end),
+        %% The slow request has been admitted and is now executing.
+        ?assert(hb_util:wait_until(fun() -> Holds() =:= [{<<"reserved">>, 20}] end, 4000)),
+        Small = hb_message:commit(
+            #{ <<"path">> => <<"//small">>, <<"small">> => <<"small-ok">> },
+            #{ <<"priv-wallet">> => PayerWallet }
+        ),
+        ?assertEqual({ok, <<"small-ok">>}, hb_http:get(Node, Small, #{})),
+        %% The slow request is still in flight and its hold survived.
+        ?assertEqual(nothing, receive {slow_done, Early} -> {finished, Early} after 0 -> nothing end),
+        ?assertEqual([{<<"charged">>, 10}, {<<"reserved">>, 20}], Holds()),
+        ?assertEqual({ok, 40}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        receive {slow_done, SlowRes} -> ?assertMatch({ok, _}, SlowRes)
+        after 30000 -> error(slow_request_timed_out)
+        end,
+        ?assertEqual([{<<"charged">>, 10}, {<<"charged">>, 15}], Holds()),
+        ?assertEqual({ok, 25}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 25}, read_p4_ledger_balance_at(Ledger, Host, Opts))
     end}.
 
 import_record_survives_fresh_options_test() ->
