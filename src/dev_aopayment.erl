@@ -1001,7 +1001,12 @@ validated_payout_intent(Account, Quantity, Key, NodeMsg) ->
     Token = normalize_target(configured_value(
         <<"ao-payment-token">>, ao_payment_token, ?DEFAULT_AO_TOKEN, NodeMsg
     )),
-    Beneficiary = normalize_target(allowed_withdraw_recipient(#{}, NodeMsg)),
+    %% Only an explicit beneficiary: the manual route's `p4-recipient' and
+    %% deposit-address fallbacks name the node's own accounts.
+    Beneficiary = normalize_target(configured_value(
+        <<"ao-payment-withdraw-recipient">>, ao_payment_withdraw_recipient,
+        undefined, NodeMsg
+    )),
     Ledger = normalize_route(configured_ledger_path(NodeMsg)),
     Binding = {NodeAddress, Deposit, Ledger, Account, Key, Token, Beneficiary, Quantity},
     ID = hb_util:encode(crypto:hash(sha256, term_to_binary({p4_payout_v1, Binding}))),
@@ -1009,9 +1014,11 @@ validated_payout_intent(Account, Quantity, Key, NodeMsg) ->
         <<"token">> => Token, <<"recipient">> => Beneficiary,
         <<"quantity">> => Quantity, <<"withdraw-id">> => ID
     }, WalletOpts),
-    case Deposit =:= NodeAddress of
-        false -> {error, payout_deposit_must_be_node_wallet};
-        true ->
+    case {Deposit =:= NodeAddress, Beneficiary} of
+        {false, _} -> {error, payout_deposit_must_be_node_wallet};
+        {true, undefined} -> {error, payout_requires_beneficiary};
+        {true, NodeAddress} -> {error, payout_beneficiary_is_node_wallet};
+        {true, _} ->
             case validate_withdrawal(#{}, Request, NodeMsg) of
                 {ok, Withdrawal} ->
                     {ok, Withdrawal#{
@@ -5250,5 +5257,51 @@ unresolved_ledger_path_is_an_error_not_zero_test_() ->
             read_ledger_balance_at(Unresolvable, Payer, Opts),
             balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts)
         ]]
+    end}.
+
+%% Automatic payout needs an explicit `ao-payment-withdraw-recipient' that is
+%% not the node wallet. The `p4-recipient' and deposit-address fallbacks of the
+%% manual route would make every payout a node-to-node self-transfer.
+payout_requires_explicit_external_beneficiary_test() ->
+    Opts = payout_test_options(),
+    Node = maps:get(<<"operator">>, Opts),
+    NoBeneficiary = maps:remove(<<"ao-payment-withdraw-recipient">>, Opts),
+    ?assertEqual({error, payout_requires_beneficiary},
+        payout_intent(<<"payer">>, Node, 7, <<"request">>, NoBeneficiary)),
+    ?assertEqual({error, payout_requires_beneficiary},
+        payout_intent(<<"payer">>, Node, 7, <<"request">>,
+            maps:remove(<<"p4-recipient">>, NoBeneficiary))),
+    ?assertEqual({error, payout_beneficiary_is_node_wallet},
+        payout_intent(<<"payer">>, Node, 7, <<"request">>,
+            Opts#{ <<"ao-payment-withdraw-recipient">> => Node })),
+    ?assertMatch({ok, #{ <<"recipient">> := _ }},
+        payout_intent(<<"payer">>, Node, 7, <<"request">>, Opts)).
+
+%% Without an external beneficiary the charge fails before any debit and
+%% leaves the reservation usable: once configured, the same charge debits
+%% once and pays the beneficiary once.
+payout_without_external_beneficiary_fails_before_debit_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, Payer, _Request, Charge, _Node, Mock} = payout_native_ledger_fixture(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            Node = maps:get(<<"operator">>, Opts),
+            [begin
+                ?assertMatch({error, #{ <<"status">> := 500 }}, charge(#{}, Charge, Bad)),
+                ?assertEqual({ok, 50}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+            end || Bad <- [
+                maps:remove(<<"ao-payment-withdraw-recipient">>, Opts),
+                Opts#{ <<"ao-payment-withdraw-recipient">> => Node }
+            ]],
+            ?assertEqual([], hb_mock_server:get_requests(Mock, payout)),
+            ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"submitted">> }}},
+                charge(#{}, Charge, Opts)),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            [Captured] = hb_mock_server:get_requests(Mock, payout),
+            Item = ar_bundles:deserialize(maps:get(<<"body">>, Captured)),
+            ?assert(lists:member(
+                {<<"Recipient">>, maps:get(<<"ao-payment-withdraw-recipient">>, Opts)},
+                Item#tx.tags))
+        after hb_mock_server:stop(Mock) end
     end}.
 -endif.
