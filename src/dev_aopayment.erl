@@ -33,6 +33,8 @@ device_info() ->
 
 %% @doc Verify and import an AO token payment into the local ledger.
 ingest(Base, Req, NodeMsg) ->
+    %% Refuse malformed settlement settings before anything is scheduled.
+    _ = {settlement_timeout_ms(NodeMsg), settlement_poll_ms(NodeMsg)},
     case verify(Base, Req, NodeMsg) of
         {ok, Payment} ->
             PaymentKey = payment_key(Payment),
@@ -1221,13 +1223,13 @@ reservations_path(Account, NodeMsg) ->
     ).
 
 reservation_amount(_Base, NodeMsg) ->
-    Value = configured_value(
+    int_config(
         <<"ao-payment-reservation-amount">>,
         ao_payment_reservation_amount,
         0,
+        0,
         NodeMsg
-    ),
-    non_negative_int(Value, 0).
+    ).
 
 reservation_ttl_ms(NodeMsg) ->
     positive_int_config(
@@ -1930,14 +1932,16 @@ with_withdrawal_lock(Key, Fun) ->
     end.
 
 auto_withdraw_enabled(_Base, NodeMsg) ->
-    enabled(
-        configured_value(
-            <<"ao-payment-auto-withdraw">>,
-            ao_payment_auto_withdraw,
-            false,
-            NodeMsg
-        )
-    ).
+    Value = configured_value(
+        <<"ao-payment-auto-withdraw">>,
+        ao_payment_auto_withdraw,
+        false,
+        NodeMsg
+    ),
+    case enabled(Value) of
+        invalid -> invalid_setting(<<"ao-payment-auto-withdraw">>, Value);
+        Enabled -> Enabled
+    end.
 
 prepare_credit_notice(Payment, NodeMsg) ->
     Opts = wallet_opts(NodeMsg),
@@ -2227,7 +2231,11 @@ enabled(true) -> true;
 enabled(<<"true">>) -> true;
 enabled(1) -> true;
 enabled(<<"1">>) -> true;
-enabled(_) -> false.
+enabled(false) -> false;
+enabled(<<"false">>) -> false;
+enabled(0) -> false;
+enabled(<<"0">>) -> false;
+enabled(_) -> invalid.
 
 normalize_balance(Balance) ->
     try {ok, hb_util:int(Balance)}
@@ -2696,20 +2704,22 @@ settlement_poll_ms(NodeMsg) ->
     ).
 
 positive_int_config(BinaryKey, AtomKey, Default, NodeMsg) ->
-    try hb_util:int(configured_value(BinaryKey, AtomKey, Default, NodeMsg)) of
-        Value when Value > 0 -> Value;
-        _ -> Default
+    int_config(BinaryKey, AtomKey, Default, 1, NodeMsg).
+
+%% @doc Read an integer setting exactly as written: an integer or its decimal
+%% digits, at least `Min'. Anything else is refused with an error naming the
+%% setting, never replaced by 0 or the default. Unset keeps the default.
+int_config(BinaryKey, AtomKey, Default, Min, NodeMsg) ->
+    Value = configured_value(BinaryKey, AtomKey, Default, NodeMsg),
+    try hb_util:int(Value) of
+        Int when Int >= Min -> Int;
+        _ -> invalid_setting(BinaryKey, Value)
     catch
-        _:_ -> Default
+        error:_ -> invalid_setting(BinaryKey, Value)
     end.
 
-non_negative_int(Value, Default) ->
-    try hb_util:int(Value) of
-        Int when Int >= 0 -> Int;
-        _ -> Default
-    catch
-        _:_ -> Default
-    end.
+invalid_setting(Key, Value) ->
+    erlang:error({invalid_ao_payment_setting, Key, Value}).
 
 state_path(Kind, Key) ->
     Digest = hb_util:encode(crypto:hash(sha256, term_to_binary(Key))),
@@ -5698,4 +5708,62 @@ payout_intent_for_node_wallet_is_never_submitted_test_() ->
             ?assertEqual([], hb_mock_server:get_requests(Mock, payout))
         after hb_mock_server:stop(Mock) end
     end}.
+
+%% A numeric or boolean setting is read exactly as written or refused with an
+%% error naming it; nothing is silently replaced by 0 or by its default. Unset
+%% settings keep their defaults, and the configurator's integer cap is exact.
+malformed_numeric_and_boolean_config_is_refused_test() ->
+    Bad = [1.0e12, <<"1e12">>, <<"1,000">>, <<"1_000">>, <<" 1000">>, -5],
+    Readers = [
+        {<<"ao-payment-reservation-amount">>, fun(O) -> reservation_amount(#{}, O) end},
+        {<<"ao-payment-reservation-ttl-ms">>, fun reservation_ttl_ms/1},
+        {<<"ao-payment-settlement-timeout-ms">>, fun settlement_timeout_ms/1},
+        {<<"ao-payment-settlement-poll-ms">>, fun settlement_poll_ms/1}
+    ],
+    [?assertError({invalid_ao_payment_setting, Key, V}, Read(#{ Key => V }))
+        || {Key, Read} <- Readers, V <- Bad],
+    [?assertError({invalid_ao_payment_setting, Key, 0}, Read(#{ Key => 0 }))
+        || {Key, Read} <- tl(Readers)],
+    AutoWithdraw = <<"ao-payment-auto-withdraw">>,
+    [?assertError({invalid_ao_payment_setting, AutoWithdraw, V},
+        auto_withdraw_enabled(#{}, #{ AutoWithdraw => V }))
+        || V <- [<<"TRUE">>, <<"yes">>, <<"on">>, 2]],
+    ?assertError(
+        {invalid_ao_payment_setting, <<"ao-payment-settlement-timeout-ms">>, <<"5s">>},
+        ingest(#{}, #{}, #{ <<"ao-payment-settlement-timeout-ms">> => <<"5s">> })),
+    Cap = <<"ao-payment-reservation-amount">>,
+    ?assertEqual(10000000000, reservation_amount(#{}, #{ Cap => 10000000000 })),
+    ?assertEqual(10000000000, reservation_amount(#{}, #{ Cap => <<"10000000000">> })),
+    ?assertEqual(0, reservation_amount(#{}, #{ Cap => 0 })),
+    ?assertEqual(0, reservation_amount(#{}, #{})),
+    ?assertEqual(?DEFAULT_RESERVATION_TTL_MS, reservation_ttl_ms(#{})),
+    ?assertEqual(600000,
+        reservation_ttl_ms(#{ <<"ao-payment-reservation-ttl-ms">> => <<"600000">> })),
+    [?assertEqual(Expected, auto_withdraw_enabled(#{}, #{ AutoWithdraw => V }))
+        || {V, Expected} <- [{true, true}, {<<"true">>, true}, {1, true},
+            {<<"1">>, true}, {false, false}, {<<"false">>, false}, {0, false},
+            {<<"0">>, false}]],
+    ?assertNot(auto_withdraw_enabled(#{}, #{})).
+
+%% A funded payer is not quoted 0 because the cap was written "2,100": the
+%% admission is refused with the setting named.
+malformed_reservation_cap_refuses_admission_test() ->
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-bad-cap">>),
+    hb_store:start(Store),
+    Wallet = ar_wallet:new(),
+    Account = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    Opts = #{
+        store => Store,
+        <<"store">> => Store,
+        <<"ao-payment-ledger-path">> => <<"/~node-process@1.0/bad-cap-ledger">>,
+        <<"ao-payment-reservation-amount">> => <<"2,100">>
+    },
+    Request = hb_message:commit(
+        #{ <<"path">> => <<"/paid">> },
+        #{ <<"priv-wallet">> => Wallet }
+    ),
+    ?assertError(
+        {invalid_ao_payment_setting, <<"ao-payment-reservation-amount">>, <<"2,100">>},
+        reserve_balance(#{}, Account, 5000,
+            #{ <<"target">> => Account, <<"request">> => Request }, Opts)).
 -endif.
