@@ -24,9 +24,14 @@ HyperBEAM's `hyper-token.lua` plus `hyper-token-p4.lua`.
 
 For metered inference, use two request hooks in this order: a `simple-pay@1.0`
 P4 hook whose offered route price equals `ao-payment-reservation-amount`, then a
-`metering@1.0` P4 hook. Use only the metering hook on the response. The first
-hook creates the reservation; it is an admission bound rather than a second
-charge.
+`metering@1.0` P4 hook, and set `metering-default-estimate` to `0`. Use only the
+metering hook on the response. The first hook creates the reservation; it is an
+admission bound rather than a second charge. The zero estimate lets the metering
+hook open its session without asking the ledger again. A second `balance` call
+for a request that already holds a reservation returns `0`, so a positive
+metering estimate refuses every funded request with `402` and leaves the first
+hook's reservation unused. The setting is node-wide, so on these routes the
+simple-pay hook is the only admission bound.
 
 The node-level `ao-payment-ledger-path` and reservation amount are trusted.
 Values embedded in a device base/request cannot override them. Charge calls

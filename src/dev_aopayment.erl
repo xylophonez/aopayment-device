@@ -5222,6 +5222,106 @@ request_scope_signing_uses_registered_node_wallet_test_() ->
         ?assertEqual(Node, hb_util:human_id(ar_wallet:to_address(Item#tx.owner, Item#tx.signature_type)))
     end}.
 
+%% docs/p4-interop.md's metered composition through native p4 and a real Lua
+%% ledger: simple-pay at the reservation amount, then metering with
+%% `metering-default-estimate' 0, and metering alone on the response. A funded
+%% payer is served and charged the metered price exactly once. With metering's
+%% default estimate (1), the second hook asks the ledger again for a request
+%% that already holds a reservation, gets 0, and every funded request is 402.
+documented_two_hook_metering_composition_test_() ->
+    {timeout, 180, fun() ->
+        Cap = 10000,
+        Funds = 20000,
+        HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+        {ok, TokenScript} =
+            file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+        {ok, P4Script} =
+            file:read_file(filename:join([HBRoot, "scripts", "hyper-token-p4.lua"])),
+        P4 = fun(Pricing) ->
+            #{
+                <<"device">> => <<"p4@1.0">>,
+                <<"ledger-device">> => <<"ao-payment@1.11">>,
+                <<"pricing-device">> => Pricing
+            }
+        end,
+        Run = fun(MeteringOpts) ->
+            Store = hb_test_utils:test_store(hb_store_volatile, <<"two-hook-metering">>),
+            hb_store:start(Store),
+            HostWallet = ar_wallet:new(),
+            Host = hb_util:human_id(ar_wallet:to_address(HostWallet)),
+            PayerWallet = ar_wallet:new(),
+            Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
+            Name = <<"two-hook-ledger-",
+                (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+            Ledger = <<"/~node-process@1.0/", Name/binary>>,
+            Node = hb_http_server:start_node(MeteringOpts#{
+                store => Store, <<"store">> => Store,
+                priv_wallet => HostWallet, <<"priv-wallet">> => HostWallet,
+                <<"port">> => 0,
+                <<"operator">> => Host, <<"p4-recipient">> => Host,
+                <<"ao-payment-token">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"ao-payment-deposit-address">> => Host,
+                <<"ao-payment-ledger-path">> => Ledger,
+                <<"ao-payment-reservation-amount">> => Cap,
+                <<"ao-payment-auto-withdraw">> => false,
+                <<"p4-non-chargable-routes">> => [
+                    #{ <<"template">> => <<"/~node-process@1.0/*">> },
+                    #{ <<"template">> => <<"/~p4@1.0/balance">> }
+                ],
+                <<"router-opts">> => #{ <<"offered">> => [
+                    #{ <<"template">> => <<"//greeting">>, <<"price">> => Cap }
+                ]},
+                <<"metering-rates">> => #{
+                    <<"request-bytes">> => 1,
+                    <<"beam-reductions">> => 0
+                },
+                <<"on">> => #{
+                    <<"request">> => [P4(<<"simple-pay@1.0">>), P4(<<"metering@1.0">>)],
+                    <<"response">> => P4(<<"metering@1.0">>)
+                },
+                <<"node-processes">> => #{ Name => #{
+                    <<"device">> => <<"process@1.0">>,
+                    <<"execution-device">> => <<"lua@5.3a">>,
+                    <<"scheduler-device">> => <<"scheduler@1.0">>,
+                    <<"module">> => [
+                        #{ <<"content-type">> => <<"text/x-lua">>,
+                            <<"name">> => <<"token.lua">>, <<"body">> => TokenScript },
+                        #{ <<"content-type">> => <<"text/x-lua">>,
+                            <<"name">> => <<"p4.lua">>, <<"body">> => P4Script }
+                    ],
+                    <<"balance">> => #{ Payer => Funds },
+                    <<"admin">> => Host
+                }}
+            }),
+            Opts = hb_http_server:get_opts(),
+            Request = hb_message:commit(
+                #{ <<"path">> => <<"//greeting">>, <<"greeting">> => <<"Hello, world!">> },
+                #{ <<"priv-wallet">> => PayerWallet }
+            ),
+            Res = hb_http:get(Node, Request, #{}),
+            {ok, Holds} = load_reservations(Payer, Opts),
+            {
+                Res,
+                read_p4_ledger_balance_at(Ledger, Payer, Opts),
+                read_p4_ledger_balance_at(Ledger, Host, Opts),
+                maps:values(Holds)
+            }
+        end,
+        %% The documented composition: served, and charged exactly once.
+        {Served, {ok, PayerAfter}, {ok, NodeAfter}, [Charged]} =
+            Run(#{ <<"metering-default-estimate">> => 0 }),
+        ?assertEqual({ok, <<"Hello, world!">>}, Served),
+        ?assertMatch(#{ <<"status">> := <<"charged">> }, Charged),
+        Price = maps:get(<<"quantity">>, Charged),
+        ?assert(Price > 0 andalso Price =< Cap),
+        ?assertEqual(Funds - Price, PayerAfter),
+        ?assertEqual(Price, NodeAfter),
+        %% Without the zero estimate the funded payer is refused.
+        {{error, Refused}, {ok, Funds}, {ok, 0}, [Unused]} = Run(#{}),
+        ?assertEqual(402, hb_maps:get(<<"status">>, Refused, undefined, #{})),
+        ?assertMatch(#{ <<"status">> := <<"reserved">>, <<"amount">> := Cap }, Unused)
+    end}.
+
 payment_expected(RequestedRecipient) ->
     #{
         <<"token">> => <<"ao-token">>,
