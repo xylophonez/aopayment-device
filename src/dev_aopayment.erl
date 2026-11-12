@@ -1404,7 +1404,25 @@ configured_payment_ledger(LedgerPath, NodeMsg) ->
         NodeMsg
     ) of
         undefined -> derive_ledger_id(LedgerPath, NodeMsg);
-        Ledger -> {ok, normalize_target(Ledger)}
+        Ledger -> matching_ledger(normalize_target(Ledger), LedgerPath, NodeMsg)
+    end.
+
+%% @doc An explicit `ao-payment-ledger' must name the process behind
+%% `ao-payment-ledger-path': Credit-Notices are scheduled onto their target,
+%% while balances and settlement are read through the path.
+matching_ledger(Ledger, undefined, _NodeMsg) ->
+    {ok, Ledger};
+matching_ledger(Ledger, LedgerPath, NodeMsg) ->
+    Route = normalize_route(LedgerPath),
+    case Route =:= <<"/", Ledger/binary, "~process@1.0">> orelse
+        derive_ledger_id(LedgerPath, NodeMsg) =:= {ok, Ledger}
+    of
+        true -> {ok, Ledger};
+        false ->
+            {error,
+                <<"ao-payment-ledger ", Ledger/binary,
+                    " is not the process at ao-payment-ledger-path ",
+                    Route/binary>>}
     end.
 
 derive_ledger_id(undefined, _NodeMsg) ->
@@ -2810,16 +2828,16 @@ configured_payment_scope_rejects_request_override_test() ->
         <<"ao-payment-token">> => <<"configured-token">>,
         <<"ao-payment-ledger">> => <<"configured-ledger">>,
         <<"ao-payment-deposit-address">> => <<"configured-deposit">>,
-        <<"ao-payment-ledger-path">> => <<"/~node-process@1.0/ledger">>
+        <<"ao-payment-ledger-path">> => <<"/configured-ledger~process@1.0">>
     },
     ?assertMatch(
-        {ok, _, _, _, <<"/~node-process@1.0/ledger">>},
+        {ok, _, _, _, <<"/configured-ledger~process@1.0">>},
         configured_payment_scope(
             #{
                 <<"token">> => <<"configured-token">>,
                 <<"ledger">> => <<"configured-ledger">>,
                 <<"deposit-address">> => <<"configured-deposit">>,
-                <<"ledger-path">> => <<"/~node-process@1.0/ledger">>
+                <<"ledger-path">> => <<"/configured-ledger~process@1.0">>
             },
             Opts
         )
@@ -2866,13 +2884,159 @@ derive_ledger_id_accepts_documented_and_shipped_paths_test_() ->
             }))
     end}.
 
+%% The shipped bootstrap sets `ao-payment-ledger' and `ao-payment-ledger-path'
+%% from the same process, with the path `/~node-process@1.0/ledger'. A
+%% different explicit ledger is refused, and the error names both settings.
+payment_scope_requires_ledger_id_to_match_ledger_path_test_() ->
+    {timeout, 30, fun() ->
+        Store = hb_test_utils:test_store(hb_store_volatile,
+            <<"ledger-pair-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>),
+        hb_store:start(Store),
+        Wallet = ar_wallet:new(),
+        Opts = #{
+            store => Store, <<"store">> => Store,
+            priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+            <<"ao-payment-deposit-address">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+            <<"node-processes">> => #{ <<"ledger">> => #{
+                <<"device">> => <<"process@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"module">> => #{ <<"content-type">> => <<"text/x-lua">>,
+                    <<"body">> => <<"function compute(base) return \"ok\", base end">> }
+            }}
+        },
+        {ok, Process} =
+            hb_ao:resolve(#{ <<"device">> => <<"node-process@1.0">> }, <<"ledger">>, Opts),
+        ID = hb_util:human_id(hb_message:id(Process, signed, Opts)),
+        Path = <<"/~node-process@1.0/ledger">>,
+        ?assertMatch({ok, _, ID, _, Path}, configured_payment_scope(#{}, Opts#{
+            <<"ao-payment-ledger">> => ID, <<"ao-payment-ledger-path">> => Path })),
+        Direct = <<"/", ID/binary, "~process@1.0">>,
+        ?assertMatch({ok, _, ID, _, Direct}, configured_payment_scope(#{}, Opts#{
+            <<"ao-payment-ledger">> => ID, <<"ao-payment-ledger-path">> => Direct })),
+        Other = hb_util:encode(crypto:strong_rand_bytes(32)),
+        Refused = configured_payment_scope(#{}, Opts#{
+            <<"ao-payment-ledger">> => Other, <<"ao-payment-ledger-path">> => Path }),
+        ?assertMatch({error, #{ <<"status">> := 500 }}, Refused),
+        {error, #{ <<"reason">> := Reason }} = Refused,
+        [?assertNotEqual(nomatch, binary:match(Reason, Part))
+            || Part <- [<<"ao-payment-ledger ">>, <<"ao-payment-ledger-path">>, Other, Path]]
+    end}.
+
+ledger_mismatch_mainnet_mock(Deposit, ID, Sender, Qty) ->
+    hb_mock_server:start([{"/[...]", mainnet, fun(Req) ->
+        Path = maps:get(<<"path">>, Req, <<>>),
+        case binary:match(Path, <<"/schedule">>) of
+            nomatch ->
+                {200, hb_json:encode(#{ <<"raw">> => #{ <<"Messages">> => [
+                    #{ <<"Target">> => Sender, <<"Tags">> => [
+                        tag(<<"Action">>, <<"Debit-Notice">>),
+                        tag(<<"Recipient">>, Deposit), tag(<<"Quantity">>, Qty)] },
+                    #{ <<"Target">> => Deposit, <<"Tags">> => [
+                        tag(<<"Action">>, <<"Credit-Notice">>),
+                        tag(<<"Sender">>, Sender), tag(<<"Quantity">>, Qty)] }
+                ]}})};
+            _ ->
+                {200, hb_json:encode(#{ <<"edges">> => [#{ <<"node">> => #{
+                    <<"message">> => #{ <<"Id">> => ID, <<"Tags">> => [
+                        tag(<<"Action">>, <<"Transfer">>),
+                        tag(<<"Recipient">>, Deposit), tag(<<"Quantity">>, Qty)] },
+                    <<"assignment">> => #{ <<"Tags">> => [tag(<<"Nonce">>, <<"7">>)] }
+                }}]})}
+        end
+    end}]).
+
+ingest_refuses_ledger_id_that_is_not_the_ledger_path_test_() ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(inets),
+        Store = hb_test_utils:test_store(hb_store_volatile, <<"ledger-mismatch">>),
+        hb_store:start(Store),
+        Wallet = ar_wallet:new(),
+        Node = hb_util:human_id(ar_wallet:to_address(Wallet)),
+        Token = hb_util:encode(crypto:strong_rand_bytes(32)),
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {ok, MockURL, Mock} = ledger_mismatch_mainnet_mock(Node, ID, Alice, <<"25">>),
+        Name = <<"ledger-mismatch-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+        LedgerPath = <<"/~node-process@1.0/", Name/binary>>,
+        HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+        {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+        URL = hb_http_server:start_node(#{
+            store => Store, <<"store">> => Store,
+            priv_wallet => Wallet, <<"priv-wallet">> => Wallet,
+            <<"operator">> => Node, <<"port">> => 0,
+            <<"ao-payment-token">> => Token,
+            <<"ao-payment-deposit-address">> => Node,
+            <<"ao-payment-ledger-path">> => LedgerPath,
+            % Explicit ledger identity naming a different process.
+            <<"ao-payment-ledger">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+            <<"ao-payment-mainnet-url">> => MockURL,
+            <<"ao-payment-settlement-timeout-ms">> => 3000,
+            <<"ao-payment-settlement-poll-ms">> => 50,
+            <<"node-processes">> => #{ Name => #{
+                <<"device">> => <<"process@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"module">> => [#{ <<"content-type">> => <<"text/x-lua">>,
+                    <<"name">> => <<"token.lua">>, <<"body">> => TokenScript }],
+                <<"balance">> => #{ <<"seed">> => 1 },
+                <<"admin">> => Node,
+                <<"token">> => Token
+            }}
+        }),
+        Opts = (hb_http_server:get_opts())#{
+            <<"ao-payment-node">> => strip_trailing_slash(URL) },
+        try
+            {ok, LedgerMsg} = hb_ao:resolve(
+                #{ <<"device">> => <<"node-process@1.0">> }, Name, Opts),
+            RealLedger = hb_util:human_id(hb_message:id(LedgerMsg, signed, Opts)),
+            Req = #{ <<"message-id">> => ID, <<"slot">> => <<"7">>,
+                <<"sender">> => Alice, <<"quantity">> => <<"25">> },
+            Result = ingest(#{}, Req, Opts),
+            Again = ingest(#{}, Req, Opts),
+            Record = load_import(payment_key(#{ <<"token">> => Token,
+                <<"message-id">> => ID }), Opts),
+            Balance = read_p4_ledger_balance_at(LedgerPath, Alice, Opts),
+            NoticeTarget =
+                case Record of
+                    {ok, #{ <<"credit-notice">> := Notice }} ->
+                        hb_maps:get(<<"target">>, Notice, undefined, Opts);
+                    _ -> undefined
+                end,
+            Summary = {
+                case Result of
+                    {ok, #{ <<"status">> := S }} -> S;
+                    {error, #{ <<"status">> := C }} -> C
+                end,
+                case Record of
+                    {ok, #{ <<"status">> := RS }} -> RS;
+                    Other -> Other
+                end,
+                Balance
+            },
+            io:format(standard_error,
+                "~nledger mismatch: real-ledger=~s notice-target=~p~n"
+                "ledger mismatch: ingest=~P~nledger mismatch: retry=~P~n"
+                "ledger mismatch: {result, record, real-ledger balance}=~p~n",
+                [RealLedger, NoticeTarget, Result, 12, Again, 12, Summary]),
+            % Correct: the import lands on the ledger the device reads, or the
+            % mismatched configuration is refused before anything is
+            % scheduled or persisted.
+            ?assert(lists:member(Summary, [
+                {<<"imported">>, <<"imported">>, {ok, 25}},
+                {500, not_found, {ok, 0}}
+            ]))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
 verify_rejects_self_transfer_and_non_positive_quantity_before_fetch_test() ->
     Deposit = hb_util:encode(crypto:strong_rand_bytes(32)),
+    Ledger = hb_util:encode(crypto:strong_rand_bytes(32)),
     Opts = #{
         <<"ao-payment-token">> => hb_util:encode(crypto:strong_rand_bytes(32)),
-        <<"ao-payment-ledger">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+        <<"ao-payment-ledger">> => Ledger,
         <<"ao-payment-deposit-address">> => Deposit,
-        <<"ao-payment-ledger-path">> => <<"/~node-process@1.0/ledger">>
+        <<"ao-payment-ledger-path">> => <<"/", Ledger/binary, "~process@1.0">>
     },
     Request = #{
         <<"message-id">> => hb_util:encode(crypto:strong_rand_bytes(32)),
