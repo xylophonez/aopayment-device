@@ -345,7 +345,7 @@ apply_reserved_charge(
                 {error, Reason} ->
                     payment_import_error(
                         500,
-                        <<"Unable to persist AO payment charge intent.">>,
+                        <<"Unable to prepare AO payment charge intent.">>,
                         Reason
                     )
             end;
@@ -5308,7 +5308,9 @@ payout_without_external_beneficiary_fails_before_debit_test_() ->
             Ledger = configured_ledger_path(Opts),
             Node = maps:get(<<"operator">>, Opts),
             [begin
-                ?assertMatch({error, #{ <<"status">> := 500 }}, charge(#{}, Charge, Bad)),
+                ?assertMatch({error, #{ <<"status">> := 500,
+                    <<"body">> := <<"Unable to prepare AO payment charge intent.">> }},
+                    charge(#{}, Charge, Bad)),
                 ?assertEqual({ok, 50}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
             end || Bad <- [
                 maps:remove(<<"ao-payment-withdraw-recipient">>, Opts),
