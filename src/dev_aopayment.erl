@@ -4883,19 +4883,35 @@ charge_and_import_intents_commit_before_ledger_effects_test_() ->
                 {200, <<>>}
             end}
         ]),
+        % The import reads its balance-before from a ledger path that resolves
+        % (an unresolvable one is refused before anything is scheduled).
+        Name = <<"ao-payment-commit-ledger-",
+            (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+        HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+        {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
         try
             Payment = #{
                 <<"token">> => maps:get(<<"ao-payment-token">>, Opts),
                 <<"message-id">> => hb_util:encode(crypto:strong_rand_bytes(32)),
                 <<"ledger">> => hb_util:encode(crypto:strong_rand_bytes(32)),
-                <<"ledger-path">> => <<"/~node-process@1.0/ao-payment-commit-ledger">>,
+                <<"ledger-path">> => <<"/~node-process@1.0/", Name/binary>>,
                 <<"sender">> => hb_util:encode(crypto:strong_rand_bytes(32)),
                 <<"recipient">> => hb_util:encode(crypto:strong_rand_bytes(32)),
                 <<"quantity">> => <<"7">>
             },
             ImportOpts = Opts#{
                 ao_payment_node => Node, <<"ao-payment-node">> => Node,
-                <<"ao-payment-settlement-timeout-ms">> => 1
+                <<"ao-payment-settlement-timeout-ms">> => 1,
+                <<"node-processes">> => #{ Name => #{
+                    <<"device">> => <<"process@1.0">>,
+                    <<"execution-device">> => <<"lua@5.3a">>,
+                    <<"scheduler-device">> => <<"scheduler@1.0">>,
+                    <<"module">> => [
+                        #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"token.lua">>, <<"body">> => TokenScript }
+                    ],
+                    <<"balance">> => #{},
+                    <<"admin">> => maps:get(<<"operator">>, Opts)
+                }}
             },
             _ = ingest_verified_payment(payment_key(Payment), Payment, ImportOpts),
             Scheduled = receive {scheduled, N} -> N after 10000 -> not_scheduled end,
