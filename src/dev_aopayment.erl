@@ -319,37 +319,41 @@ apply_reserved_charge(
 ) ->
     case read_p4_ledger_balance_at(LedgerPath, Recipient, LedgerOpts) of
         {ok, RecipientBalance} ->
-            LedgerCharge = ledger_charge_request(Req, NodeMsg),
-            case mark_reservation_charging(
-                Account,
-                Recipient,
-                Quantity,
-                ReservationKey,
-                LedgerCharge,
-                PayerBalance,
-                RecipientBalance,
-                with_ledger_slot_before(
-                    LedgerPath, ReservationKey, ReservationState, LedgerOpts
-                ),
-                NodeMsg
-            ) of
-                {ok, ChargingState} ->
-                    complete_prepared_charge(
-                        Base,
-                        LedgerPath,
+            case ledger_charge_request(Req, NodeMsg) of
+                {ok, LedgerCharge} ->
+                    case mark_reservation_charging(
                         Account,
+                        Recipient,
                         Quantity,
                         ReservationKey,
                         LedgerCharge,
-                        ChargingState,
+                        PayerBalance,
+                        RecipientBalance,
+                        with_ledger_slot_before(
+                            LedgerPath, ReservationKey, ReservationState, LedgerOpts
+                        ),
                         NodeMsg
-                    );
-                {error, Reason} ->
-                    payment_import_error(
-                        500,
-                        <<"Unable to prepare AO payment charge intent.">>,
-                        Reason
-                    )
+                    ) of
+                        {ok, ChargingState} ->
+                            complete_prepared_charge(
+                                Base,
+                                LedgerPath,
+                                Account,
+                                Quantity,
+                                ReservationKey,
+                                LedgerCharge,
+                                ChargingState,
+                                NodeMsg
+                            );
+                        {error, Reason} ->
+                            payment_import_error(
+                                500,
+                                <<"Unable to prepare AO payment charge intent.">>,
+                                Reason
+                            )
+                    end;
+                Error ->
+                    Error
             end;
         Error ->
             Error
@@ -671,12 +675,12 @@ apply_charge(Base, Req, LedgerPath, NodeMsg) ->
         true ->
             unsafe_auto_withdraw_error();
         false ->
-            apply_ledger_charge(
-                Base,
-                LedgerPath,
-                ledger_charge_request(Req, NodeMsg),
-                NodeMsg
-            )
+            case ledger_charge_request(Req, NodeMsg) of
+                {ok, LedgerCharge} ->
+                    apply_ledger_charge(Base, LedgerPath, LedgerCharge, NodeMsg);
+                Error ->
+                    Error
+            end
     end.
 
 apply_ledger_charge(_Base, LedgerPath, LedgerCharge, NodeMsg) ->
@@ -698,19 +702,33 @@ unsafe_auto_withdraw_error() ->
         unsafe_auto_withdraw_configuration
     ).
 
+%% @doc Sign the charge for one ledger: its `target' is the ledger's signed
+%% process ID, as the Credit-Notice's is. A ledger takes only a message that
+%% names it, so no other ledger that trusts this node applies the charge.
+%% Without that ID nothing is signed.
 ledger_charge_request(Req, NodeMsg) ->
     Account = normalize_target(direct_get(<<"account">>, Req)),
     Recipient = normalize_target(direct_get(<<"recipient">>, Req)),
     Quantity = hb_util:int(direct_get(<<"quantity">>, Req)),
-    hb_message:commit(
-        #{
-            <<"path">> => <<"charge">>,
-            <<"account">> => Account,
-            <<"recipient">> => Recipient,
-            <<"quantity">> => Quantity
-        },
-        wallet_opts(NodeMsg)
-    ).
+    case configured_payment_ledger(configured_ledger_path(NodeMsg), NodeMsg) of
+        {ok, Ledger} when ?IS_ID(Ledger) ->
+            {ok, hb_message:commit(
+                #{
+                    <<"target">> => Ledger,
+                    <<"path">> => <<"charge">>,
+                    <<"account">> => Account,
+                    <<"recipient">> => Recipient,
+                    <<"quantity">> => Quantity
+                },
+                wallet_opts(NodeMsg)
+            )};
+        Other ->
+            {error, #{
+                <<"status">> => 500,
+                <<"body">> => <<"AO payment ledger identity is not available.">>,
+                <<"reason">> => format_reason(Other)
+            }}
+    end.
 
 with_account_lock(LedgerPath, Account, Fun) ->
     Lock = {{?MODULE, node(), normalize_route(LedgerPath), Account}, self()},
@@ -4158,7 +4176,7 @@ charging_record_persists_exact_signed_charge_test() ->
         <<"recipient">> => Recipient,
         <<"quantity">> => 7
     },
-    LedgerCharge = ledger_charge_request(Req, Opts),
+    {ok, LedgerCharge} = ledger_charge_request(Req, with_test_ledger(Opts)),
     State = #{
         Key => #{
             <<"status">> => <<"reserved">>,
@@ -4684,13 +4702,31 @@ payout_test_options() ->
         <<"ao-payment-auto-withdraw">> => true
     }.
 
+%% A ledger ID and its route, for signing a charge with no ledger process.
+with_test_ledger(Opts) ->
+    Ledger = hb_util:encode(crypto:strong_rand_bytes(32)),
+    Opts#{
+        <<"ao-payment-ledger">> => Ledger,
+        <<"ao-payment-ledger-path">> => <<"/", Ledger/binary, "~process@1.0">>
+    }.
+
+ledger_charge_refused_without_ledger_identity_test() ->
+    Opts = payout_test_options(),
+    Req = #{ <<"account">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+        <<"recipient">> => maps:get(<<"p4-recipient">>, Opts), <<"quantity">> => 7 },
+    ?assertMatch({error, #{ <<"status">> := 500,
+            <<"body">> := <<"AO payment ledger identity is not available.">> }},
+        ledger_charge_request(Req, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 500 }},
+        ledger_charge_request(Req, Opts#{ <<"ao-payment-ledger">> => <<>> })).
+
 payout_test_charge(Opts) ->
     Account = hb_util:encode(crypto:strong_rand_bytes(32)),
     Key = hb_util:encode(crypto:strong_rand_bytes(32)),
     Recipient = maps:get(<<"p4-recipient">>, Opts),
     Req = #{ <<"account">> => Account, <<"recipient">> => Recipient,
         <<"quantity">> => 7 },
-    LedgerCharge = ledger_charge_request(Req, Opts),
+    {ok, LedgerCharge} = ledger_charge_request(Req, with_test_ledger(Opts)),
     {ok, State} = mark_reservation_charging(Account, Recipient, 7, Key,
         LedgerCharge, 20, 0,
         #{ Key => #{ <<"status">> => <<"reserved">>, <<"amount">> => 10 } }, Opts),
@@ -4864,7 +4900,7 @@ payout_native_mark_charging(Opts, Payer, Request, Charge) ->
     {ok, _, State0} = reservation_for(Payer, Key, Opts),
     State = with_ledger_slot_before(configured_ledger_path(Opts), Key, State0, Opts),
     ?assertMatch(#{ <<"ledger-slot-before">> := _ }, maps:get(Key, State)),
-    LedgerCharge = ledger_charge_request(Charge, Opts),
+    {ok, LedgerCharge} = ledger_charge_request(Charge, Opts),
     {ok, _} = mark_reservation_charging(Payer, maps:get(<<"p4-recipient">>, Opts), 7,
         Key, LedgerCharge, 50, 0, State, Opts),
     {Key, LedgerCharge}.
@@ -4918,6 +4954,26 @@ payout_native_first_charge_and_terminal_retry_test_() ->
         after hb_mock_server:stop(Mock) end
     end}.
 
+%% HyperBEAM c002b6a6: a ledger takes a message only when its `target' is the
+%% assignment's `process', the ledger's signed process ID.
+payout_native_charge_targets_its_ledger_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, Payer, Request, Charge, _Node, Mock} = payout_native_ledger_fixture(false),
+        try
+            Path = configured_ledger_path(Opts),
+            ?assertMatch({ok, _}, charge(#{}, Charge, Opts)),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Path, Payer, Opts)),
+            {terminal, Entry, _} = reservation_for(Payer, request_key(Request, Opts), Opts),
+            LedgerCharge = maps:get(<<"ledger-charge">>, Entry),
+            ?assert(lists:member(<<"target">>, hb_message:committed(LedgerCharge, all, Opts))),
+            {ok, Schedule} = hb_ao:resolve(#{ <<"path">> => <<Path/binary, "/schedule">> }, Opts),
+            Assignment = hb_ao:get(<<"assignments/1">>, Schedule, Opts),
+            Body = hb_ao:get(<<"body">>, Assignment, Opts),
+            ?assertEqual(hb_message:id(LedgerCharge, signed, Opts), hb_message:id(Body, signed, Opts)),
+            ?assertEqual(hb_ao:get(<<"process">>, Assignment, Opts), hb_ao:get(<<"target">>, Body, Opts))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
 payout_native_debit_before_charged_crash_reconciles_test_() ->
     {timeout, 60, fun() ->
         {Opts, Payer, Request, Charge, _Node, Mock} = payout_native_ledger_fixture(false),
@@ -4925,7 +4981,7 @@ payout_native_debit_before_charged_crash_reconciles_test_() ->
             Key = request_key(Request, Opts),
             {ok, _Entry, State} = reservation_for(Payer, Key, Opts),
             Recipient = maps:get(<<"p4-recipient">>, Opts),
-            LedgerCharge = ledger_charge_request(Charge, Opts),
+            {ok, LedgerCharge} = ledger_charge_request(Charge, Opts),
             {ok, _} = mark_reservation_charging(Payer, Recipient, 7, Key,
                 LedgerCharge, 50, 0, State, Opts),
             {ok, _} = apply_ledger_charge(#{}, configured_ledger_path(Opts), LedgerCharge, Opts),
@@ -5538,8 +5594,8 @@ failed_intent_commit_sends_nothing_test_() ->
             Account = hb_util:encode(crypto:strong_rand_bytes(32)),
             Key = hb_util:encode(crypto:strong_rand_bytes(32)),
             Node = maps:get(<<"p4-recipient">>, ChargeOpts),
-            LedgerCharge = ledger_charge_request(#{ <<"account">> => Account,
-                <<"recipient">> => Node, <<"quantity">> => 7 }, ChargeOpts),
+            {ok, LedgerCharge} = ledger_charge_request(#{ <<"account">> => Account,
+                <<"recipient">> => Node, <<"quantity">> => 7 }, with_test_ledger(ChargeOpts)),
             ?assertMatch({error, _},
                 mark_reservation_charging(Account, Node, 7, Key, LedgerCharge, 20, 0,
                     #{ Key => #{ <<"status">> => <<"reserved">>, <<"amount">> => 10 } },
@@ -5623,7 +5679,7 @@ payout_native_credit_during_confirm_keeps_charge_test_() ->
             {ok, _Hold, State0} = reservation_for(Payer, Key, Opts),
             {ok, PayerBefore} = read_p4_ledger_balance_at(LedgerPath, Payer, Opts),
             {ok, RecipientBefore} = read_p4_ledger_balance_at(LedgerPath, Recipient, Opts),
-            LedgerCharge = ledger_charge_request(maps:get(charge, F), Opts),
+            {ok, LedgerCharge} = ledger_charge_request(maps:get(charge, F), Opts),
             {ok, Charging} = mark_reservation_charging(Payer, Recipient, 7, Key,
                 LedgerCharge, PayerBefore, RecipientBefore, State0, Opts),
             % The payer's 25-unit AO deposit is imported (as ingest/3 does after verify/3).
@@ -5788,7 +5844,7 @@ payout_intent_for_node_wallet_is_never_submitted_test_() ->
             Node = maps:get(<<"operator">>, Opts),
             Key = request_key(Request, Opts),
             {ok, _Entry, State} = reservation_for(Payer, Key, Opts),
-            LedgerCharge = ledger_charge_request(Charge, Opts),
+            {ok, LedgerCharge} = ledger_charge_request(Charge, Opts),
             {ok, Charging} = mark_reservation_charging(Payer, Node, 7, Key,
                 LedgerCharge, 50, 0, State, Opts),
             Entry = #{ <<"payout-intent">> := Intent } = maps:get(Key, Charging),
