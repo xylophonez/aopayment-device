@@ -1001,12 +1001,7 @@ validated_payout_intent(Account, Quantity, Key, NodeMsg) ->
     Token = normalize_target(configured_value(
         <<"ao-payment-token">>, ao_payment_token, ?DEFAULT_AO_TOKEN, NodeMsg
     )),
-    %% Only an explicit beneficiary: the manual route's `p4-recipient' and
-    %% deposit-address fallbacks name the node's own accounts.
-    Beneficiary = normalize_target(configured_value(
-        <<"ao-payment-withdraw-recipient">>, ao_payment_withdraw_recipient,
-        undefined, NodeMsg
-    )),
+    Beneficiary = payout_beneficiary(NodeMsg),
     Ledger = normalize_route(configured_ledger_path(NodeMsg)),
     Binding = {NodeAddress, Deposit, Ledger, Account, Key, Token, Beneficiary, Quantity},
     ID = hb_util:encode(crypto:hash(sha256, term_to_binary({p4_payout_v1, Binding}))),
@@ -1029,6 +1024,15 @@ validated_payout_intent(Account, Quantity, Key, NodeMsg) ->
                 Error -> Error
             end
     end.
+
+%% @doc The automatic payout beneficiary: only an explicit
+%% `ao-payment-withdraw-recipient'. The manual route's `p4-recipient' and
+%% deposit-address fallbacks name the node's own accounts.
+payout_beneficiary(NodeMsg) ->
+    normalize_target(configured_value(
+        <<"ao-payment-withdraw-recipient">>, ao_payment_withdraw_recipient,
+        undefined, NodeMsg
+    )).
 
 %% @doc A reply to the push is not a debit: the ledger answers {ok, _} even
 %% when its charge handler rejects the charge. A charge becomes `charged', with
@@ -1095,11 +1099,16 @@ submit_reserved_payout(Intent, NodeMsg) ->
         <<"ao-payment-deposit-address">>, ao_payment_deposit_address,
         NodeAddress, NodeMsg
     )),
+    Recipient = normalize_target(maps:get(<<"recipient">>, Intent)),
     case NodeAddress =:= maps:get(<<"node">>, Intent)
             andalso Deposit =:= maps:get(<<"deposit">>, Intent)
             andalso normalize_route(configured_ledger_path(NodeMsg)) =:=
-                maps:get(<<"ledger">>, Intent) of
-        false -> withdraw_error(409, <<"Payout identity or ledger configuration changed.">>);
+                maps:get(<<"ledger">>, Intent)
+            andalso Recipient =:= payout_beneficiary(NodeMsg)
+            andalso Recipient =/= NodeAddress of
+        false ->
+            withdraw_error(409,
+                <<"Payout identity, beneficiary or ledger configuration changed.">>);
         true ->
             Request = hb_message:commit(maps:with(
                 [<<"token">>, <<"recipient">>, <<"quantity">>, <<"withdraw-id">>],
@@ -5314,6 +5323,37 @@ payout_without_external_beneficiary_fails_before_debit_test_() ->
             ?assert(lists:member(
                 {<<"Recipient">>, maps:get(<<"ao-payment-withdraw-recipient">>, Opts)},
                 Item#tx.tags))
+        after hb_mock_server:stop(Mock) end
+    end}.
+%% A payout intent bound before automatic payouts required an explicit
+%% beneficiary names the node wallet. Retrying its charge must not submit it,
+%% whether the beneficiary is still missing or is configured as the node.
+payout_intent_for_node_wallet_is_never_submitted_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, Payer, Request, Charge, _Node, Mock} = payout_native_ledger_fixture(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            Node = maps:get(<<"operator">>, Opts),
+            Key = request_key(Request, Opts),
+            {ok, _Entry, State} = reservation_for(Payer, Key, Opts),
+            LedgerCharge = ledger_charge_request(Charge, Opts),
+            {ok, Charging} = mark_reservation_charging(Payer, Node, 7, Key,
+                LedgerCharge, 50, 0, State, Opts),
+            Entry = #{ <<"payout-intent">> := Intent } = maps:get(Key, Charging),
+            ok = store_reservations(Payer, Charging#{
+                Key => Entry#{ <<"payout-intent">> => Intent#{ <<"recipient">> => Node } }
+            }, Opts),
+            {ok, _} = apply_ledger_charge(#{}, Ledger, LedgerCharge, Opts),
+            [
+                ?assertMatch({ok, #{ <<"payout">> := #{ <<"status">> := <<"pending">> }}},
+                    charge(#{}, Charge, Retry))
+             || Retry <- [
+                    maps:remove(<<"ao-payment-withdraw-recipient">>, Opts),
+                    Opts#{ <<"ao-payment-withdraw-recipient">> => Node }
+                ]
+            ],
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            ?assertEqual([], hb_mock_server:get_requests(Mock, payout))
         after hb_mock_server:stop(Mock) end
     end}.
 -endif.
