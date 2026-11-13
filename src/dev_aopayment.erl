@@ -5277,6 +5277,18 @@ payout_requires_explicit_external_beneficiary_test() ->
     ?assertMatch({ok, #{ <<"recipient">> := _ }},
         payout_intent(<<"payer">>, Node, 7, <<"request">>, Opts)).
 
+%% An external `p4-recipient' is not a payout beneficiary either: only an
+%% explicit `ao-payment-withdraw-recipient' names where automatic payouts go.
+payout_ignores_external_p4_recipient_test() ->
+    Opts = payout_test_options(),
+    Node = maps:get(<<"operator">>, Opts),
+    External = hb_util:encode(crypto:strong_rand_bytes(32)),
+    ?assertEqual({error, payout_requires_beneficiary},
+        payout_intent(<<"payer">>, Node, 7, <<"request">>,
+            (maps:remove(<<"ao-payment-withdraw-recipient">>, Opts))#{
+                <<"p4-recipient">> => External
+            })).
+
 %% Without an external beneficiary the charge fails before any debit and
 %% leaves the reservation usable: once configured, the same charge debits
 %% once and pays the beneficiary once.
