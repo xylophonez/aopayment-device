@@ -2197,9 +2197,17 @@ wait_for_ledger_credit(Payment, Slot, Deadline, _LastSeen, NodeMsg) ->
                 },
                 NodeMsg
             );
-        {error, #{ <<"body">> := <<"Local payment ledger computation failed.">> }} =
-                Failure ->
-            Failure;
+        {failure, Reason} ->
+            settlement_error(
+                503,
+                <<"Local payment ledger computation failed.">>,
+                Payment,
+                #{
+                    <<"ledger-slot">> => Slot,
+                    <<"reason">> => format_reason(Reason)
+                },
+                NodeMsg
+            );
         {error, Error} ->
             wait_or_timeout(Payment, Slot, Deadline, {error, Error}, NodeMsg)
     end.
@@ -2224,6 +2232,7 @@ read_ledger_credit_status(Payment, Slot, NodeMsg) ->
             (hb_util:bin(Slot))/binary, "/results/status">>,
     case hb_ao:resolve(#{ <<"path">> => StatusPath }, ledger_resolve_opts(NodeMsg)) of
         {ok, LedgerStatus} -> {ok, LedgerStatus};
+        {failure, Reason} -> {failure, Reason};
         {_, Reason} -> {error, Reason}
     end.
 
@@ -5012,6 +5021,43 @@ ingest_reply_for_another_notice_records_no_slot_test_() ->
                 ingest(#{}, Req1, Opts)),
             ?assertNot(maps:is_key(<<"ledger-slot">>, Scheduled1)),
             ?assertEqual({ok, 25}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% A Credit-Notice assigned on a ledger whose computation fails (a replayed
+%% message, HyperBEAM scripts/hyper-token.lua:500-506) is reported at once,
+%% not polled until the settlement timeout, and is never marked imported.
+ingest_on_failed_ledger_reports_at_once_test_() ->
+    {timeout, 90, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(
+            #{ <<"7">> => {ID, Alice, <<"25">>} }, #{ <<"seed">> => 1 }, false),
+        try
+            Req = ingest_request(ID, <<"7">>, Alice),
+            {ok, Payment} = verify(#{}, Req, Opts),
+            Key = payment_key(Payment),
+            {ok, Pending} = prepare_payment_import(Payment, Opts),
+            ok = store_import(Key, Pending, Opts),
+            Ledger = configured_ledger_path(Opts),
+            Replayed = prepare_credit_notice(#{
+                <<"ledger">> => maps:get(<<"ao-payment-ledger">>, Opts),
+                <<"token">> => maps:get(<<"ao-payment-token">>, Opts),
+                <<"recipient">> => Alice, <<"sender">> => Alice,
+                <<"quantity">> => 1, <<"message-id">> => <<"replayed-notice">>
+            }, Opts),
+            [{ok, _} = hb_http:post(maps:get(<<"ao-payment-node">>, Opts),
+                <<Ledger/binary, "/schedule">>, Replayed, #{}) || _ <- [1, 2]],
+            {ok, _} = schedule_credit_notice(Pending, Opts),
+            {Micros, Res} = timer:tc(fun() ->
+                ingest(#{}, Req,
+                    Opts#{ <<"ao-payment-settlement-timeout-ms">> => 30000 })
+            end),
+            ?assertMatch({error, #{ <<"status">> := 503,
+                <<"body">> := <<"Local payment ledger computation failed.">> }}, Res),
+            ?assert(Micros < 15000000),
+            ?assertMatch({ok, #{ <<"status">> := <<"scheduled">> }},
+                load_import(Key, Opts))
         after hb_mock_server:stop(Mock) end
     end}.
 
