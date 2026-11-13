@@ -4983,6 +4983,38 @@ ingest_settles_credit_whose_schedule_reply_was_lost_test_() ->
         after hb_mock_server:stop(Mock) end
     end}.
 
+%% A scheduler reply whose body is another Credit-Notice records no slot, so
+%% the ledger's ok result for that notice never settles this import.
+ingest_reply_for_another_notice_records_no_slot_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID1 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID2 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(#{
+            <<"7">> => {ID1, Alice, <<"25">>},
+            <<"8">> => {ID2, Alice, <<"25">>}
+        }, #{ <<"seed">> => 1 }, false),
+        try
+            [{Req1, Key1, Pending1}, {_, _, Pending2}] = [
+                begin
+                    Req = ingest_request(ID, Slot, Alice),
+                    {ok, Payment} = verify(#{}, Req, Opts),
+                    {ok, Pending} = prepare_payment_import(Payment, Opts),
+                    {Req, payment_key(Payment), Pending}
+                end
+             || {ID, Slot} <- [{ID1, <<"7">>}, {ID2, <<"8">>}]
+            ],
+            {ok, Reply2} = schedule_credit_notice(Pending2, Opts),
+            Scheduled1 = with_ledger_slot(
+                Pending1#{ <<"status">> => <<"scheduled">> }, Reply2, Opts),
+            ok = store_import(Key1, Scheduled1, Opts),
+            ?assertMatch({error, #{ <<"status">> := 503 }},
+                ingest(#{}, Req1, Opts)),
+            ?assertNot(maps:is_key(<<"ledger-slot">>, Scheduled1)),
+            ?assertEqual({ok, 25}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
 %% A Credit-Notice that the ledger applied settles even when the recipient is
 %% debited between the import's balance read and its settlement.
 ingest_landed_credit_settles_despite_concurrent_debit_test_() ->
