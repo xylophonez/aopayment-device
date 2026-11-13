@@ -3959,6 +3959,58 @@ measured_price_above_hold_never_spends_another_hold_test_() ->
         ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Host, Opts))
     end}.
 
+%% A `charging' reservation left durable by a crash between admission and the
+%% ledger debit owes its measured quantity, not its smaller admission hold, on
+%% reconciliation. `charging' entries are never pruned, so the stranded entry
+%% persists. A later over-hold charge of a different request must leave that
+%% full quantity intact: `reserved_total' counts the larger of a charging
+%% entry's hold and its quantity. Without that, the second charge spends the
+%% credit the in-flight charge still owes and drives the payer negative.
+stale_charging_quantity_bounds_a_later_over_hold_charge_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := PayerWallet } = p4_ledger_node(100, 10, #{}),
+        [First, Second] = [
+            hb_message:commit(
+                #{ <<"path">> => <<"/paid">>, <<"nonce">> => N },
+                #{ <<"priv-wallet">> => PayerWallet }
+            )
+         || N <- [1, 2]
+        ],
+        Hold = fun(Request) ->
+            balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts)
+        end,
+        Charge = fun(Request, Quantity) ->
+            charge(#{}, hb_message:commit(
+                #{ <<"account">> => Payer, <<"recipient">> => Host,
+                    <<"quantity">> => Quantity, <<"request">> => Request },
+                Opts
+            ), Opts)
+        end,
+        % Admit both requests at the hold of 10.
+        ?assertEqual({ok, 10}, Hold(First)),
+        ?assertEqual({ok, 10}, Hold(Second)),
+        % Second's charge was measured at 91, above its hold, and crashed after
+        % the entry was marked `charging' but before the debit, leaving it
+        % durable. Reconciliation of Second will still debit the full 91.
+        KeySecond = request_key(Second, Opts),
+        {ok, State0} = load_reservations(Payer, Opts),
+        Stuck = (maps:get(KeySecond, State0))#{
+            <<"status">> => <<"charging">>,
+            <<"quantity">> => 91
+        },
+        ?assertEqual(ok, store_reservations(Payer, State0#{ KeySecond => Stuck }, Opts)),
+        % First's measured price (15) exceeds its hold (10). The excess may come
+        % only from credit no live hold guarantees. Second's in-flight charge
+        % still owes 91, so the required credit is 15 + 91 = 106, above the
+        % payer's 100. The charge is refused and nothing is debited.
+        ?assertMatch(
+            {error, #{ <<"status">> := 402, <<"price">> := 15, <<"required">> := 106 }},
+            Charge(First, 15)
+        ),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+    end}.
+
 import_record_survives_fresh_options_test() ->
     Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-imports">>),
     hb_store:start(Store),
