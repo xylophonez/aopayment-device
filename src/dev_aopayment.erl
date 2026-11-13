@@ -294,16 +294,16 @@ apply_reserved_charge(
     Base,
     Req,
     LedgerPath,
-    _Account,
-    _Recipient,
-    _Quantity,
+    Account,
+    Recipient,
+    Quantity,
     undefined,
     _ReservationState,
     _LedgerOpts,
     _PayerBalance,
     NodeMsg
 ) ->
-    apply_charge(Base, Req, LedgerPath, NodeMsg);
+    apply_charge(Base, Req, LedgerPath, Account, Recipient, Quantity, NodeMsg);
 apply_reserved_charge(
     Base,
     Req,
@@ -670,17 +670,42 @@ complete_prepared_charge(
             )
     end.
 
-apply_charge(Base, Req, LedgerPath, NodeMsg) ->
+%% @doc A charge without a hold. As for a held charge, the push reply is not a
+%% debit: the charge is answered paid only on confirm_charge_debit/6's proof.
+%% Nothing is recorded either way.
+apply_charge(Base, Req, LedgerPath, Account, Recipient, Quantity, NodeMsg) ->
     case auto_withdraw_enabled(Base, NodeMsg) of
         true ->
             unsafe_auto_withdraw_error();
         false ->
             case ledger_charge_request(Req, NodeMsg) of
                 {ok, LedgerCharge} ->
-                    apply_ledger_charge(Base, LedgerPath, LedgerCharge, NodeMsg);
+                    apply_unheld_charge(
+                        Base, LedgerPath, Account, Recipient, Quantity, LedgerCharge, NodeMsg
+                    );
                 Error ->
                     Error
             end
+    end.
+
+apply_unheld_charge(Base, LedgerPath, Account, Recipient, Quantity, LedgerCharge, NodeMsg) ->
+    case apply_ledger_charge(Base, LedgerPath, LedgerCharge, NodeMsg) of
+        {ok, PushReply} = Success ->
+            case confirm_charge_debit(
+                Account, Recipient, Quantity,
+                #{ <<"ledger-charge">> => LedgerCharge },
+                pushed_slot(PushReply), NodeMsg
+            ) of
+                ok -> Success;
+                {error, {ledger_debit_not_confirmed, Reason}} ->
+                    payment_import_error(
+                        502,
+                        <<"Local ledger did not confirm this charge's debit; nothing is paid.">>,
+                        Reason
+                    )
+            end;
+        Error ->
+            Error
     end.
 
 apply_ledger_charge(_Base, LedgerPath, LedgerCharge, NodeMsg) ->
@@ -1062,16 +1087,22 @@ payout_beneficiary(NodeMsg) ->
 confirm_prepared_charge(Account, Key, Quantity, State, PushedSlot, NodeMsg) ->
     Entry = maps:get(Key, State),
     Recipient = maps:get(<<"recipient">>, Entry),
-    case Account =:= Recipient of
-        true -> consume_reservation(Account, Key, Quantity, State, NodeMsg);
-        false ->
-            Ledger = configured_ledger_path(NodeMsg),
-            case charge_was_applied(
-                Ledger, Account, Recipient, Quantity, Entry, PushedSlot, NodeMsg
-            ) of
-                {ok, _Slot} -> consume_reservation(Account, Key, Quantity, State, NodeMsg);
-                {error, Reason} -> {error, {ledger_debit_not_confirmed, Reason}}
-            end
+    case confirm_charge_debit(Account, Recipient, Quantity, Entry, PushedSlot, NodeMsg) of
+        ok -> consume_reservation(Account, Key, Quantity, State, NodeMsg);
+        Error -> Error
+    end.
+
+%% @doc The debit proof shared by held and unheld charges: `Entry' carries the
+%% exact signed `ledger-charge' that was pushed.
+confirm_charge_debit(Account, Account, _Quantity, _Entry, _PushedSlot, _NodeMsg) ->
+    ok;
+confirm_charge_debit(Account, Recipient, Quantity, Entry, PushedSlot, NodeMsg) ->
+    Ledger = configured_ledger_path(NodeMsg),
+    case charge_was_applied(
+        Ledger, Account, Recipient, Quantity, Entry, PushedSlot, NodeMsg
+    ) of
+        {ok, _Slot} -> ok;
+        {error, Reason} -> {error, {ledger_debit_not_confirmed, Reason}}
     end.
 
 %% @doc The slot the ledger assigned to a pushed message, from its own reply.
@@ -4681,6 +4712,9 @@ auto_withdraw_configuration_fails_before_local_charge_test() ->
             #{},
             #{},
             <<"/~node-process@1.0/ledger">>,
+            <<"payer">>,
+            <<"node">>,
+            7,
             #{ <<"ao-payment-auto-withdraw">> => true }
         )
     ).
@@ -5115,6 +5149,57 @@ native_charge_rejected_by_ledger_is_not_recorded_charged_test_() ->
         ?assertEqual({ok, 50}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
         ?assertMatch({terminal, #{ <<"status">> := <<"charging">> }, _},
             reservation_for(Payer, request_key(Request, Opts), Opts))
+    end}.
+
+%% Without a hold (reservation amount 0, the default) a charge is answered
+%% paid only on the same proof of its debit. A ledger whose `admin' is not the
+%% node's signing key replies {ok, _} to the push without debiting: 502, payer
+%% 50, nothing recorded. A ledger that takes the node's charge debits once.
+native_unreserved_charge_is_paid_only_on_proven_debit_test_() ->
+    {timeout, 90, fun() ->
+        Charge = fun(LedgerTakesNode) ->
+            Opts0 = (payout_test_options())#{
+                <<"ao-payment-auto-withdraw">> => false,
+                <<"ao-payment-reservation-amount">> => 0
+            },
+            PayerWallet = ar_wallet:new(),
+            Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
+            Name = <<"unreserved-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+            Ledger = <<"/~node-process@1.0/", Name/binary>>,
+            HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+            {ok, TokenScript} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+            {ok, P4Script} = file:read_file(filename:join([HBRoot, "scripts", "hyper-token-p4.lua"])),
+            Admin = case LedgerTakesNode of
+                true -> maps:get(<<"operator">>, Opts0);
+                false -> hb_util:encode(crypto:strong_rand_bytes(32))
+            end,
+            _ = hb_http_server:start_node(Opts0#{
+                <<"port">> => 0,
+                <<"ao-payment-ledger-path">> => Ledger,
+                <<"node-processes">> => #{ Name => #{
+                    <<"device">> => <<"process@1.0">>,
+                    <<"execution-device">> => <<"lua@5.3a">>,
+                    <<"scheduler-device">> => <<"scheduler@1.0">>,
+                    <<"module">> => [
+                        #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"token.lua">>, <<"body">> => TokenScript },
+                        #{ <<"content-type">> => <<"text/x-lua">>, <<"name">> => <<"p4.lua">>, <<"body">> => P4Script }
+                    ],
+                    <<"balance">> => #{ Payer => 50 },
+                    <<"admin">> => Admin
+                }}
+            }),
+            Opts = hb_http_server:get_opts(),
+            Request = hb_message:commit(#{ <<"path">> => <<"/paid">> },
+                #{ <<"priv-wallet">> => PayerWallet }),
+            Result = charge(#{}, hb_message:commit(#{
+                <<"account">> => Payer, <<"recipient">> => maps:get(<<"p4-recipient">>, Opts),
+                <<"quantity">> => 7, <<"request">> => Request
+            }, Opts), Opts),
+            {Result, read_p4_ledger_balance_at(Ledger, Payer, Opts),
+                reservation_for(Payer, request_key(Request, Opts), Opts)}
+        end,
+        ?assertMatch({{error, #{ <<"status">> := 502 }}, {ok, 50}, not_found}, Charge(false)),
+        ?assertMatch({{ok, _}, {ok, 43}, not_found}, Charge(true))
     end}.
 
 %% The push reply's slot is used only if that slot's assignment carries this
