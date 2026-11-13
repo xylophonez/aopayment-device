@@ -31,7 +31,11 @@ hook open its session without asking the ledger again. A second `balance` call
 for a request that already holds a reservation returns `0`, so a positive
 metering estimate refuses every funded request with `402` and leaves the first
 hook's reservation unused. The setting is node-wide, so on these routes the
-simple-pay hook is the only admission bound.
+simple-pay hook is the only admission bound. For the same reason, every metered
+route must carry a positive simple-pay price: with the zero metering estimate, a
+route the simple-pay hook prices at `0` is admitted with no reservation, and its
+metering response charge is then refused with `402` after the request has
+already run, leaving the work executed but unpaid.
 
 The node-level `ao-payment-ledger-path` and reservation amount are trusted.
 Values embedded in a device base/request cannot override them. Charge calls
