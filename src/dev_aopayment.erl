@@ -4109,6 +4109,77 @@ charge_and_import_intents_commit_before_ledger_effects_test_() ->
         after hb_mock_server:stop(Mock) end
     end}.
 
+%% A failed intent commit stops the side effect it guards. An LMDB map too
+%% small for the intent record makes the commit fail (MDB_MAP_FULL): the
+%% withdrawal is not submitted, the Credit-Notice is not scheduled, and the
+%% charge is not marked charging, so it is not pushed.
+failed_intent_commit_sends_nothing_test_() ->
+    {timeout, 60, fun() ->
+        {ok, _} = application:ensure_all_started(hackney),
+        ok = hb_http:start(),
+        ok = hb_http_client:init_prometheus(),
+        {ok, URL, Mock} = hb_mock_server:start([
+            {"/", submit, {202, <<"{\"message\":\"Processing DataItem\"}">>}},
+            {"/[...]", schedule, {200, <<>>}}
+        ]),
+        FullOpts = fun(Tag) ->
+            Store = #{
+                <<"store-module">> => hb_store_lmdb,
+                <<"name">> => list_to_binary(filename:absname(
+                    "cache-TEST/ao-payment-full-" ++ Tag ++ "-" ++
+                        integer_to_list(erlang:unique_integer([positive])))),
+                <<"capacity">> => 8192,
+                <<"flush-every">> => 0
+            },
+            ok = hb_store:start(Store),
+            (payout_test_options())#{ store => Store, <<"store">> => Store }
+        end,
+        try
+            Recipient = hb_util:encode(crypto:strong_rand_bytes(32)),
+            WithdrawOpts = hb_private:set(
+                (FullOpts("withdraw"))#{
+                    <<"ao-payment-withdraw-recipient">> => Recipient,
+                    <<"ao-payment-submit-url">> => URL
+                },
+                <<"ao-payment-withdraw-secret">>, <<"full-secret">>, #{}),
+            ?assertMatch({error, #{ <<"status">> := 500 }},
+                withdraw(#{}, #{
+                    <<"recipient">> => Recipient, <<"quantity">> => <<"7">>,
+                    <<"withdraw-id">> => <<"full-withdrawal">>,
+                    <<"withdraw-secret">> => <<"full-secret">>
+                }, WithdrawOpts)),
+            ImportOpts = (FullOpts("import"))#{
+                ao_payment_node => URL, <<"ao-payment-node">> => URL,
+                <<"ao-payment-settlement-timeout-ms">> => 1
+            },
+            Payment = #{
+                <<"token">> => maps:get(<<"ao-payment-token">>, ImportOpts),
+                <<"message-id">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"ledger">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"ledger-path">> => <<"/~node-process@1.0/ao-payment-full-ledger">>,
+                <<"sender">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"recipient">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+                <<"quantity">> => <<"7">>
+            },
+            ?assertMatch({error, #{ <<"status">> := 500 }},
+                ingest_verified_payment(payment_key(Payment), Payment, ImportOpts)),
+            ChargeOpts = FullOpts("charge"),
+            Account = hb_util:encode(crypto:strong_rand_bytes(32)),
+            Key = hb_util:encode(crypto:strong_rand_bytes(32)),
+            Node = maps:get(<<"p4-recipient">>, ChargeOpts),
+            LedgerCharge = ledger_charge_request(#{ <<"account">> => Account,
+                <<"recipient">> => Node, <<"quantity">> => 7 }, ChargeOpts),
+            ?assertMatch({error, _},
+                mark_reservation_charging(Account, Node, 7, Key, LedgerCharge, 20, 0,
+                    #{ Key => #{ <<"status">> => <<"reserved">>, <<"amount">> => 10 } },
+                    ChargeOpts)),
+            ?assertEqual({[], []}, {
+                hb_mock_server:get_requests(Mock, submit),
+                hb_mock_server:get_requests(Mock, schedule)
+            })
+        after hb_mock_server:stop(Mock) end
+    end}.
+
 %% Auto-payout node (payout_test_options: reservation cap 10, operator = node
 %% wallet = deposit address) whose real hyper-token ledger also accepts this
 %% device's AO import Credit-Notices. Payer starts with 50 and holds 10 for
