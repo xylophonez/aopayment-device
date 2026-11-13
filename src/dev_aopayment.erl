@@ -1605,10 +1605,9 @@ credit_to_payment(CreditMsg, Expected, NodeMsg) ->
             ForwardedRecipient ->
                 %% Credit the normalised address that P4 reads for this
                 %% account, and refuse anything that is not an address.
-                Account = normalize_target(ForwardedRecipient),
-                case hb_util:is_human_id(Account) of
-                    true -> Account;
-                    false -> invalid
+                case hb_committer:address(ForwardedRecipient) of
+                    {ok, Account} -> Account;
+                    error -> invalid
                 end
         end,
     case RequestedRecipient =:= undefined orelse
@@ -3261,7 +3260,8 @@ import_recipient_is_normalised_or_refused_test() ->
                 )
             )
         end,
-        [<<" ", A/binary>>, <<"local-recipient">>, <<>>]
+        [<<" ", A/binary>>, <<"local-recipient">>, <<>>,
+            <<"local-recipient-0123456789abcdef">>]
     ).
 
 %% The imported recipient is used inside the ledger read path, so a value that
