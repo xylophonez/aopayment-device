@@ -4113,6 +4113,56 @@ finished_request_hold_is_released_and_live_hold_kept_test() ->
         lists:sort(maps:keys(State))
     ).
 
+%% After a restart the request processes that owned the live holds are gone.
+%% A persisted owner pid string may, by pid reuse, name an unrelated process
+%% that is now alive. `hold_owner_alive' then reads the owner as live and keeps
+%% the hold -- the safe direction -- until its TTL expires, when it is released.
+%% The dead request never returns, so the hold is never charged: once released,
+%% `reservation_for' reports no active reservation, which `charge' refuses.
+restarted_hold_aliasing_a_live_pid_is_kept_until_ttl_then_released_test() ->
+    Store = hb_test_utils:test_store(hb_store_volatile, <<"ao-payment-alias-hold">>),
+    hb_store:start(Store),
+    Wallet = ar_wallet:new(),
+    Account = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    TTL = 300,
+    Opts = #{
+        store => Store,
+        <<"store">> => Store,
+        <<"ao-payment-ledger-path">> => <<"/~node-process@1.0/alias-hold-ledger">>,
+        <<"ao-payment-reservation-amount">> => 30,
+        <<"ao-payment-reservation-ttl-ms">> => TTL
+    },
+    Request = hb_message:commit(
+        #{ <<"path">> => <<"/paid">>, <<"nonce">> => 1 },
+        #{ <<"priv-wallet">> => Wallet }
+    ),
+    Key = request_key(Request, Opts),
+    % A live process standing in for the unrelated process that the restarted
+    % node's reused pid now names.
+    Alias = spawn(fun() -> receive stop -> ok end end),
+    Now = erlang:system_time(millisecond),
+    Entry = #{
+        <<"status">> => <<"reserved">>,
+        <<"amount">> => 30,
+        <<"created-at">> => Now,
+        <<"expires-at">> => Now + TTL,
+        <<"owner">> => list_to_binary(pid_to_list(Alias))
+    },
+    ?assertEqual(ok, store_reservations(Account, #{ Key => Entry }, Opts)),
+    % Before the TTL: the aliased owner is alive, so pruning keeps the hold.
+    ?assertMatch({ok, _, _}, reservation_for(Account, Key, Opts)),
+    {ok, Kept} = load_reservations(Account, Opts),
+    ?assertEqual([Key], maps:keys(Kept)),
+    ?assertEqual(30, reserved_total(Kept)),
+    % After the TTL: pruning releases the hold, freeing its credit. A later
+    % charge for the dead request finds no active reservation.
+    timer:sleep(TTL + 100),
+    ?assertEqual(not_found, reservation_for(Account, Key, Opts)),
+    {ok, Released} = load_reservations(Account, Opts),
+    ?assertEqual(#{}, Released),
+    ?assertEqual(0, reserved_total(Released)),
+    Alias ! stop.
+
 %% Two requests from one payer in flight at once over real HTTP: the second
 %% admission must not release the first request's live hold, and each request
 %% is charged its own price exactly once.
