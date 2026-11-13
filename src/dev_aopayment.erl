@@ -1909,6 +1909,9 @@ wait_for_ledger_credit(Payment, BeforeBalance, ExpectedBalance, Deadline, _LastS
                 {balance, Balance},
                 NodeMsg
             );
+        {error, #{ <<"body">> := <<"Local payment ledger computation failed.">> }} =
+                Failure ->
+            Failure;
         {error, Error} ->
             wait_or_timeout(
                 Payment,
@@ -4253,7 +4256,7 @@ payout_slow_mu_does_not_hold_payer_account_lock_test_() ->
 %% computation (HyperBEAM scripts/hyper-token.lua:500-506). Ledger reads then
 %% return the device's 503 error instead of crashing on `{failure, _}'.
 ledger_read_failure_is_a_clean_error_test_() ->
-    {timeout, 60, fun() ->
+    {timeout, 90, fun() ->
         {Opts, Payer, _Request, _Charge, Node, Mock} =
             payout_native_ledger_fixture(false),
         try
@@ -4275,7 +4278,19 @@ ledger_read_failure_is_a_clean_error_test_() ->
             ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
                 read_ledger_balance_at(Ledger, Payer, Opts)),
             ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
-                read_p4_ledger_balance_at(Ledger, Payer, Opts))
+                read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+            % Import settlement reports the failure at once instead of
+            % polling the failed ledger until the settlement timeout.
+            {Micros, Settled} = timer:tc(fun() ->
+                await_imported_payment(
+                    #{ <<"ledger-path">> => Ledger, <<"recipient">> => Payer,
+                        <<"quantity">> => <<"1">>, <<"balance-before">> => 0 },
+                    Opts#{ <<"ao-payment-settlement-timeout-ms">> => 30000 }
+                )
+            end),
+            ?assertMatch({error, #{ <<"status">> := 503, <<"body">> := Failed }},
+                Settled),
+            ?assert(Micros < 15000000)
         after hb_mock_server:stop(Mock) end
     end}.
 
