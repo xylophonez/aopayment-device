@@ -3226,6 +3226,24 @@ credit_to_payment_rejects_requested_recipient_mismatch_test() ->
         credit_to_payment(Credit, Expected, #{})
     ).
 
+%% A requested recipient in any committer form matches a Credit-Notice that
+%% forwards the same address in any committer form.
+credit_to_payment_matches_requested_recipient_in_did_ar_form_test() ->
+    A = hb_util:encode(crypto:strong_rand_bytes(32)),
+    lists:foreach(
+        fun(Form) ->
+            ?assertMatch(
+                {ok, #{ <<"recipient">> := A }},
+                credit_to_payment(
+                    credit_notice([tag(<<"X-HB-Recipient">>, Form)]),
+                    payment_expected(<<"did:ar:", A/binary>>),
+                    #{}
+                )
+            )
+        end,
+        [A, <<"did:ar:", A/binary>>, hb_committer:uri(A)]
+    ).
+
 %% A forwarded X-HB-Recipient in a committer form (an address, a did:ar URI,
 %% or the uri-did-ar label of hb_message:signers) is credited to the normalised
 %% address that P4 reads. Any other value is refused, naming the tag, before
