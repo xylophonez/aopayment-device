@@ -4561,8 +4561,9 @@ payout_native_credit_during_confirm_keeps_charge_test_() ->
                     fun() -> ingest_verified_payment(PaymentKey, Payment, Opts) end)),
             ?assertEqual({ok, 75}, read_p4_ledger_balance_at(LedgerPath, Payer, Opts)),
             % The charge continues: ledger push, then confirmation.
-            Result = complete_prepared_charge(#{}, LedgerPath, Payer, 7, Key,
-                LedgerCharge, Charging, Opts),
+            % charge/3 submits the owed payout once the account lock is released.
+            Result = submit_owed_payout(complete_prepared_charge(#{}, LedgerPath, Payer, 7, Key,
+                LedgerCharge, Charging, Opts), Opts),
             Retry = charge(#{}, maps:get(charge, F), Opts),
             % p4's public balance query (signed request, no outer target): available credit.
             {ok, Available} = balance(#{}, #{ <<"request">> => maps:get(request, F) }, Opts),
