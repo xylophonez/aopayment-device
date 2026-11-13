@@ -5766,4 +5766,91 @@ malformed_reservation_cap_refuses_admission_test() ->
         {invalid_ao_payment_setting, <<"ao-payment-reservation-amount">>, <<"2,100">>},
         reserve_balance(#{}, Account, 5000,
             #{ <<"target">> => Account, <<"request">> => Request }, Opts)).
+
+%% What an HTTP client sees for a malformed reservation cap through real
+%% `p4@1.0' admission: the device refuses by raising, which `hb_hook' turns
+%% into a `failure' (HTTP 500, `hb_http:status_code/2') whose body names the
+%% setting and its malformed value. The funded payer is not coerced to a 0
+%% quote and is never charged. The device's error tuple is deliberately not
+%% used here: `dev_p4' masks a ledger `{error, _}' into a generic
+%% "Error checking ledger balance." 500 that drops the setting name, so the
+%% raise is what surfaces the named refusal past p4.
+malformed_reservation_cap_http_refusal_names_the_setting_test_() ->
+    {timeout, 90, fun() ->
+        Cap = <<"2,100">>,
+        Price = 100,
+        Funds = 150,
+        HBRoot = filename:dirname(filename:dirname(code:which(hb))),
+        {ok, TokenScript} =
+            file:read_file(filename:join([HBRoot, "scripts", "hyper-token.lua"])),
+        {ok, P4Script} =
+            file:read_file(filename:join([HBRoot, "scripts", "hyper-token-p4.lua"])),
+        Store = hb_test_utils:test_store(hb_store_volatile, <<"bad-cap-http">>),
+        hb_store:start(Store),
+        HostWallet = ar_wallet:new(),
+        Host = hb_util:human_id(ar_wallet:to_address(HostWallet)),
+        PayerWallet = ar_wallet:new(),
+        Payer = hb_util:human_id(ar_wallet:to_address(PayerWallet)),
+        Name = <<"bad-cap-ledger-",
+            (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+        Ledger = <<"/~node-process@1.0/", Name/binary>>,
+        Processor = #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => <<"ao-payment@1.11">>,
+            <<"pricing-device">> => <<"simple-pay@1.0">>
+        },
+        Node = hb_http_server:start_node(#{
+            store => Store, <<"store">> => Store,
+            priv_wallet => HostWallet, <<"priv-wallet">> => HostWallet,
+            <<"port">> => 0,
+            <<"operator">> => Host, <<"p4-recipient">> => Host,
+            <<"ao-payment-token">> => hb_util:encode(crypto:strong_rand_bytes(32)),
+            <<"ao-payment-deposit-address">> => Host,
+            <<"ao-payment-ledger-path">> => Ledger,
+            <<"ao-payment-reservation-amount">> => Cap,
+            <<"ao-payment-auto-withdraw">> => false,
+            <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor },
+            <<"router-opts">> => #{ <<"offered">> => [
+                #{ <<"template">> => <<"//greeting">>, <<"price">> => Price }
+            ]},
+            <<"p4-non-chargable-routes">> => [
+                #{ <<"template">> => <<"/~node-process@1.0/*">> },
+                #{ <<"template">> => <<"/~ao-payment@1.11/*">> },
+                #{ <<"template">> => <<"/~p4@1.0/balance">> }
+            ],
+            <<"node-processes">> => #{ Name => #{
+                <<"device">> => <<"process@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"module">> => [
+                    #{ <<"content-type">> => <<"text/x-lua">>,
+                        <<"name">> => <<"token.lua">>, <<"body">> => TokenScript },
+                    #{ <<"content-type">> => <<"text/x-lua">>,
+                        <<"name">> => <<"p4.lua">>, <<"body">> => P4Script }
+                ],
+                <<"balance">> => #{ Payer => Funds },
+                <<"admin">> => Host
+            }}
+        }),
+        Opts = hb_http_server:get_opts(),
+        Request = hb_message:commit(
+            #{ <<"path">> => <<"//greeting">>, <<"greeting">> => <<"Hello, world!">> },
+            #{ <<"priv-wallet">> => PayerWallet }
+        ),
+        Contains = fun(Needle, Hay) ->
+            binary:match(Hay, Needle) =/= nomatch
+        end,
+        % The client sees a fail-closed `failure' (HTTP 500, by
+        % `hb_http:status_code(failure, _)') that names the setting and its
+        % malformed value, not a coerced 0 quote.
+        Result = hb_http:get(Node, Request, #{}),
+        ?assertMatch({failure, B} when is_binary(B), Result),
+        {failure, Body} = Result,
+        ?assert(Contains(<<"invalid_ao_payment_setting">>, Body)),
+        ?assert(Contains(<<"ao-payment-reservation-amount">>, Body)),
+        ?assert(Contains(<<"2,100">>, Body)),
+        ?assertEqual(500, hb_http:status_code(failure, Opts)),
+        % The malformed cap never admitted or charged the payer.
+        ?assertEqual({ok, Funds}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+    end}.
 -endif.
