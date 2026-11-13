@@ -446,7 +446,9 @@ charge_was_applied(LedgerPath, Account, Recipient, Quantity, Reservation, NodeMs
     ).
 
 %% @doc As above, with the slot from the ledger's own reply to this charge's
-%% push when there is one, which saves searching the schedule for it.
+%% push when there is one. The reply names a slot, not a message, so the
+%% schedule is read from that slot: only a slot whose assignment carries this
+%% charge's signed ID is used.
 charge_was_applied(LedgerPath, Account, Recipient, Quantity, Reservation, PushedSlot, NodeMsg) ->
     Opts = ledger_resolve_opts(NodeMsg),
     LedgerCharge = hb_maps:get(<<"ledger-charge">>, Reservation, undefined, NodeMsg),
@@ -458,11 +460,11 @@ charge_was_applied(LedgerPath, Account, Recipient, Quantity, Reservation, Pushed
             {error, missing_ledger_charge};
         {true, true} ->
             ChargeID = hb_util:human_id(hb_message:id(LedgerCharge, signed, Opts)),
-            Found = case PushedSlot of
-                undefined -> ledger_charge_slot(LedgerPath, ChargeID, From, Opts);
-                _ -> {ok, PushedSlot}
+            Start = case PushedSlot of
+                undefined -> From;
+                _ -> PushedSlot
             end,
-            case Found of
+            case ledger_charge_slot(LedgerPath, ChargeID, Start, Opts) of
                 {ok, Slot} ->
                     case {
                         ledger_balances_at_slot(LedgerPath, [Account, Recipient], Slot - 1, Opts),
@@ -4691,6 +4693,31 @@ native_charge_rejected_by_ledger_is_not_recorded_charged_test_() ->
         ?assertEqual({ok, 50}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
         ?assertMatch({terminal, #{ <<"status">> := <<"charging">> }, _},
             reservation_for(Payer, request_key(Request, Opts), Opts))
+    end}.
+
+%% The push reply's slot is used only if that slot's assignment carries this
+%% charge's signed ID. A reply naming another charge's slot (B, same payer and
+%% price, debited) must not prove a charge (A) that never reached the ledger.
+pushed_slot_must_carry_this_charge_test_() ->
+    {timeout, 90, fun() ->
+        {Opts, Payer, PayerWallet, _Node, Mock} = payout_native_ledger(false),
+        try
+            Ledger = configured_ledger_path(Opts),
+            Recipient = maps:get(<<"p4-recipient">>, Opts),
+            {RequestA, ChargeA} = payout_native_paid_request(Opts, Payer, PayerWallet, 1),
+            {RequestB, ChargeB} = payout_native_paid_request(Opts, Payer, PayerWallet, 2),
+            {KeyA, _} = payout_native_mark_charging(Opts, Payer, RequestA, ChargeA),
+            {ok, ReplyB} = charge(#{}, ChargeB, Opts),
+            SlotB = hb_util:int(maps:get(<<"slot">>, ReplyB)),
+            {ok, State} = load_reservations(Payer, Opts),
+            EntryA = maps:get(KeyA, State),
+            EntryB = maps:get(request_key(RequestB, Opts), State),
+            ?assertMatch({error, {ledger_charge_not_scheduled, _}},
+                charge_was_applied(Ledger, Payer, Recipient, 7, EntryA, SlotB, Opts)),
+            ?assertEqual({ok, SlotB},
+                charge_was_applied(Ledger, Payer, Recipient, 7, EntryB, SlotB, Opts)),
+            ?assertEqual({ok, 43}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+        after hb_mock_server:stop(Mock) end
     end}.
 
 ledger_slot_record_is_best_effort_test() ->
