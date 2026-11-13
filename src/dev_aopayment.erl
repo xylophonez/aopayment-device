@@ -508,11 +508,28 @@ assignment_message_id(Assignment, Opts) ->
     end.
 
 %% @doc Read balances from the state the ledger process cached for one slot.
+%% A failed read is retried as read_p4_ledger_balance_at/4 retries one.
 ledger_balances_at_slot(LedgerPath, Targets, Slot, Opts) ->
+    ledger_balances_at_slot(
+        LedgerPath, Targets, Slot, Opts, fun hb_ao:resolve/2, ?LEDGER_READ_ATTEMPTS
+    ).
+
+ledger_balances_at_slot(LedgerPath, Targets, Slot, Opts, ResolveFun, Attempts) ->
+    case read_ledger_balances_at_slot(LedgerPath, Targets, Slot, Opts, ResolveFun) of
+        {error, {ledger_state_unavailable, _, _}} when Attempts > 1 ->
+            timer:sleep(?LEDGER_READ_RETRY_MS),
+            ledger_balances_at_slot(
+                LedgerPath, Targets, Slot, Opts, ResolveFun, Attempts - 1
+            );
+        Result ->
+            Result
+    end.
+
+read_ledger_balances_at_slot(LedgerPath, Targets, Slot, Opts, ResolveFun) ->
     LedgerRoute = normalize_route(LedgerPath),
     StatePath =
         <<LedgerRoute/binary, "/compute&slot=", (hb_util:bin(Slot))/binary>>,
-    try hb_ao:resolve(#{ <<"path">> => StatePath }, Opts) of
+    try ResolveFun(#{ <<"path">> => StatePath }, Opts) of
         {ok, State} when is_map(State) ->
             Balances = hb_ao:get(<<"balance">>, State, #{}, Opts),
             lists:foldr(
@@ -3883,6 +3900,33 @@ ledger_slot_record_is_best_effort_test() ->
     ?assertEqual(State, with_ledger_slot_before(
         <<"/~node-process@1.0/no-ledger">>, <<"request">>, State, #{}
     )).
+
+%% A transient failure to read a slot's cached state must not decide a charge:
+%% the read is retried as the balance read is. A state that cannot be read
+%% after every attempt, or that holds a malformed balance, is still an error.
+ledger_slot_state_read_is_retried_test() ->
+    Ledger = <<"/~node-process@1.0/slot-retry">>,
+    Calls = atomics:new(1, []),
+    Read = fun(Failures, Reply) ->
+        fun(#{ <<"path">> := <<"/~node-process@1.0/slot-retry/compute&slot=4">> }, _) ->
+            case atomics:add_get(Calls, 1, 1) =< Failures of
+                true -> {error, transient};
+                false -> Reply
+            end
+        end
+    end,
+    State = {ok, #{ <<"balance">> => #{ <<"payer">> => 43, <<"node">> => 7 } }},
+    ?assertEqual({ok, [43, 7]}, ledger_balances_at_slot(Ledger, [<<"payer">>, <<"node">>],
+        4, #{}, Read(?LEDGER_READ_ATTEMPTS - 1, State), ?LEDGER_READ_ATTEMPTS)),
+    ?assertEqual(?LEDGER_READ_ATTEMPTS, atomics:exchange(Calls, 1, 0)),
+    ?assertMatch({error, {ledger_state_unavailable, 4, _}},
+        ledger_balances_at_slot(Ledger, [<<"payer">>], 4, #{},
+            Read(?LEDGER_READ_ATTEMPTS, State), ?LEDGER_READ_ATTEMPTS)),
+    ?assertEqual(?LEDGER_READ_ATTEMPTS, atomics:exchange(Calls, 1, 0)),
+    ?assertMatch({error, _}, ledger_balances_at_slot(Ledger, [<<"payer">>], 4, #{},
+        Read(0, {ok, #{ <<"balance">> => #{ <<"payer">> => <<"4.5">> } }}),
+        ?LEDGER_READ_ATTEMPTS)),
+    ?assertEqual(1, atomics:get(Calls, 1)).
 
 request_scope_signing_uses_registered_node_wallet_test_() ->
     {timeout, 30, fun() ->
