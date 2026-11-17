@@ -591,14 +591,20 @@ read_ledger_balances_at_slot(LedgerPath, Targets, Slot, Opts, ResolveFun) ->
 %% without it the proof searches from slot 0, as for records made before
 %% this field existed.
 with_ledger_slot_before(LedgerPath, Key, State, Opts) ->
+    case ledger_current_slot(LedgerPath, Opts) of
+        {ok, Slot} ->
+            State#{ Key => (maps:get(Key, State))#{ <<"ledger-slot-before">> => Slot } };
+        error ->
+            State
+    end.
+
+%% @doc The ledger's current slot, or `error' (logged) when it cannot be read.
+ledger_current_slot(LedgerPath, Opts) ->
     LedgerRoute = normalize_route(LedgerPath),
     try
         {ok, RawSlot} =
             hb_ao:resolve(#{ <<"path">> => <<LedgerRoute/binary, "/slot/current">> }, Opts),
-        hb_util:int(RawSlot)
-    of
-        Slot ->
-            State#{ Key => (maps:get(Key, State))#{ <<"ledger-slot-before">> => Slot } }
+        {ok, hb_util:int(RawSlot)}
     catch
         Class:Reason ->
             ?event(warning,
@@ -607,7 +613,7 @@ with_ledger_slot_before(LedgerPath, Key, State, Opts) ->
                     {reason, {Class, Reason}}
                 }
             ),
-            State
+            error
     end.
 
 prepared_charge_matches(Reservation, Req, Account, Quantity, NodeMsg) ->
