@@ -1,8 +1,8 @@
 # AO Payment Device
 
-Standalone HyperBEAM Forge package for `ao-payment@1.11`.
+Standalone HyperBEAM Forge package for `ao-payment@1.12`.
 
-`ao-payment@1.11` verifies AO token payment notices, imports accepted payments
+`ao-payment@1.12` verifies AO token payment notices, imports accepted payments
 into a local HyperBEAM token ledger, exposes guarded AO withdrawals, and acts as
 a native `p4@1.0` ledger device. It replaces the older `process-ledger@1.0`
 adapter shape by speaking p4's `balance` and `charge` calls directly.
@@ -19,7 +19,7 @@ source revision requires a new package/pin before release.
 ## Compatibility
 
 - HyperBEAM pin: `ad415bdaaf887fb76c0a8b4f54d91fab3f9fccd8`
-- Device name: `ao-payment@1.11`
+- Device name: `ao-payment@1.12`
 - Runtime ledger path: a local process route such as
   `/~node-process@1.0/ledger`
 
@@ -41,10 +41,10 @@ scripts/pre-push-test.sh
 
 That script compiles this repo, packages and verifies the Forge archive, clones
 HyperBEAM at the pinned commit, builds a combined preloaded store containing
-HyperBEAM core devices plus `ao-payment@1.11`, starts a real HyperBEAM test node,
+HyperBEAM core devices plus `ao-payment@1.12`, starts a real HyperBEAM test node,
 and proves:
 
-- `ao-payment@1.11` loads by name from the preloaded store;
+- `ao-payment@1.12` loads by name from the preloaded store;
 - `p4@1.0` can use it directly as `ledger-device`;
 - an unfunded signed request is rejected;
 - a funded signed request succeeds;
@@ -63,14 +63,14 @@ scripts/install-git-hooks.sh
 
 ## p4 Configuration
 
-Use `ao-payment@1.11` as the p4 ledger device and point it at the local ledger
+Use `ao-payment@1.12` as the p4 ledger device and point it at the local ledger
 process:
 
 ```erlang
 #{
     <<"device">> => <<"p4@1.0">>,
     <<"pricing-device">> => <<"simple-pay@1.0">>,
-    <<"ledger-device">> => <<"ao-payment@1.11">>,
+    <<"ledger-device">> => <<"ao-payment@1.12">>,
     <<"ledger-path">> => <<"/~node-process@1.0/ledger">>
 }
 ```
@@ -174,10 +174,13 @@ After tests pass, publish the Forge package artifacts generated under
 spec ID in your node's `name-resolvers` and trust the publisher address in
 `trusted-device-signers`.
 
-## HyperBEAM v0.11 / device 1.11
+## HyperBEAM v0.11 / device 1.12
 
 This release targets HyperBEAM-dev RC4 `ad415bdaaf887fb76c0a8b4f54d91fab3f9fccd8`.
-Use `ao-payment@1.11` with newly built specification and implementation IDs; old
+`ao-payment@1.12` follows the published `ao-payment@1.11` package (source
+`c649256`). Its ledger charge names the ledger as `target`, which the ledger of
+`lapee-p4-bootstrap@1.14` requires. Pair 1.12 with bootstrap 1.14.
+Use `ao-payment@1.12` with newly built specification and implementation IDs; old
 immutable packages are not replaced by updating source. Keep one payment
 implementation active for a ledger during an upgrade: the account locks are
 scoped to the loaded archive module. Preserve the private ledger and payment
