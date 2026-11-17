@@ -187,11 +187,11 @@ assert_match(Expected, Actual, Label) ->
 %% without replacing or modifying the host's preloaded device index.
 test_package_options() ->
     case os:getenv("AOPAYMENT_TEST_PACKAGE") of
-        false -> {<<"ao-payment@1.11">>, #{}};
+        false -> {<<"ao-payment@1.12">>, #{}};
         Metadata ->
             {ok, Raw} = file:read_file(Metadata),
             P = hb_json:decode(Raw),
-            Spec = maps:get(<<"ao-payment@1.11">>, maps:get(<<"specs">>, P)),
+            Spec = maps:get(<<"ao-payment@1.12">>, maps:get(<<"specs">>, P)),
             [Impl] = maps:get(<<"impls">>, P),
             {Spec, #{
                 <<"trusted-devices">> => #{ Spec => Impl },

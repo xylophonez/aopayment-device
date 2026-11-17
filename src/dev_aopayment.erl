@@ -7,7 +7,7 @@
 %%% mainnet state before scheduling a local `Credit-Notice' into the configured
 %%% ledger process.
 -module(dev_aopayment).
--implements(<<"ao-payment@1.11">>).
+-implements(<<"ao-payment@1.12">>).
 -export([device_info/0, ingest/3, verify/3, withdraw/3, balance/3, charge/3]).
 -include_lib("hb/include/hb.hrl").
 
@@ -3684,7 +3684,7 @@ signed_withdrawal_sends_at_most_once_over_http_test_() ->
             end,
             Post = fun(Suffix, Msg) ->
                 hb_http:post(maps:get(node, F),
-                    <<"/~ao-payment@1.11/withdraw", Suffix/binary>>, Msg, #{})
+                    <<"/~ao-payment@1.12/withdraw", Suffix/binary>>, Msg, #{})
             end,
             Beneficiary = maps:get(beneficiary, F),
             NoID = Sign(#{ <<"recipient">> => Beneficiary, <<"quantity">> => 7 }),
@@ -3750,7 +3750,7 @@ node_signed_credit_notice_is_not_withdraw_authority_test_() ->
             }, Opts),
             Results = [
                 hb_http:post(maps:get(node, F),
-                    <<"/~ao-payment@1.11/withdraw", Suffix/binary>>, Notice, #{})
+                    <<"/~ao-payment@1.12/withdraw", Suffix/binary>>, Notice, #{})
              || Suffix <- [<<>>, <<"?withdraw-id=n1">>, <<"?withdraw-id=n2">>]
             ],
             Sent = hb_mock_server:get_requests(Mock, mu),
@@ -4356,7 +4356,7 @@ p4_ledger_node(Balance, Cap, Extra) ->
 p4_ledger_processor(PricingDevice) ->
     #{
         <<"device">> => <<"p4@1.0">>,
-        <<"ledger-device">> => <<"ao-payment@1.11">>,
+        <<"ledger-device">> => <<"ao-payment@1.12">>,
         <<"pricing-device">> => PricingDevice
     }.
 
@@ -5381,7 +5381,7 @@ documented_two_hook_metering_composition_test_() ->
         P4 = fun(Pricing) ->
             #{
                 <<"device">> => <<"p4@1.0">>,
-                <<"ledger-device">> => <<"ao-payment@1.11">>,
+                <<"ledger-device">> => <<"ao-payment@1.12">>,
                 <<"pricing-device">> => Pricing
             }
         end,
@@ -6037,7 +6037,7 @@ malformed_reservation_cap_http_refusal_names_the_setting_test_() ->
         Ledger = <<"/~node-process@1.0/", Name/binary>>,
         Processor = #{
             <<"device">> => <<"p4@1.0">>,
-            <<"ledger-device">> => <<"ao-payment@1.11">>,
+            <<"ledger-device">> => <<"ao-payment@1.12">>,
             <<"pricing-device">> => <<"simple-pay@1.0">>
         },
         Node = hb_http_server:start_node(#{
@@ -6056,7 +6056,7 @@ malformed_reservation_cap_http_refusal_names_the_setting_test_() ->
             ]},
             <<"p4-non-chargable-routes">> => [
                 #{ <<"template">> => <<"/~node-process@1.0/*">> },
-                #{ <<"template">> => <<"/~ao-payment@1.11/*">> },
+                #{ <<"template">> => <<"/~ao-payment@1.12/*">> },
                 #{ <<"template">> => <<"/~p4@1.0/balance">> }
             ],
             <<"node-processes">> => #{ Name => #{
