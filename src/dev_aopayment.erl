@@ -492,8 +492,9 @@ charge_was_applied(LedgerPath, Account, Recipient, Quantity, Reservation, Pushed
             end
     end.
 
-%% @doc Find the slot the ledger's scheduler assigned to the charge message,
-%% reading the ledger's schedule forward from `From' one page at a time.
+%% @doc Find the slot the ledger's scheduler assigned to a message (a charge,
+%% or an import's Credit-Notice), reading the ledger's schedule forward from
+%% `From' one page at a time.
 ledger_charge_slot(LedgerPath, ChargeID, From, Opts) ->
     LedgerRoute = normalize_route(LedgerPath),
     SchedulePath =
@@ -1699,13 +1700,23 @@ credit_to_payment(CreditMsg, Expected, NodeMsg) ->
 prepare_payment_import(Payment, NodeMsg) ->
     case read_ledger_balance(Payment, NodeMsg) of
         {ok, BeforeBalance} ->
-            {ok, Payment#{
+            {ok, with_import_slot_before(Payment#{
                 <<"status">> => <<"prepared">>,
                 <<"balance-before">> => BeforeBalance,
                 <<"credit-notice">> => prepare_credit_notice(Payment, NodeMsg)
-            }};
+            }, NodeMsg)};
         Error ->
             Error
+    end.
+
+%% @doc Record the ledger's current slot before the Credit-Notice is
+%% scheduled: any assignment of the notice is later, which bounds the schedule
+%% search when the scheduler's reply is lost. Best effort, as for a charge
+%% (with_ledger_slot_before/4): without it the search starts at slot 0.
+with_import_slot_before(Payment, NodeMsg) ->
+    case ledger_current_slot(ledger_route(Payment, NodeMsg), ledger_resolve_opts(NodeMsg)) of
+        {ok, Slot} -> Payment#{ <<"ledger-slot-before">> => Slot };
+        error -> Payment
     end.
 
 schedule_new_import(PaymentKey, PendingPayment, NodeMsg) ->
@@ -2115,18 +2126,22 @@ recorded_credit_status(Payment, NodeMsg) ->
     end.
 
 %% @doc Record the process and slot of the first assignment of this payment's
-%% Credit-Notice in the ledger's schedule.
+%% Credit-Notice in the ledger's schedule. The search starts after the slot
+%% recorded before the notice was scheduled (slot 0 for a record without
+%% one), with the charge path's search. The process is the notice's target:
+%% the ledger takes only a message that names its signed process ID.
 first_credit_assignment(Payment, NodeMsg) ->
     Opts = ledger_resolve_opts(NodeMsg),
+    From = hb_maps:get(<<"ledger-slot-before">>, Payment, -1, NodeMsg) + 1,
     try
         Notice = hb_maps:get(<<"credit-notice">>, Payment, undefined, NodeMsg),
         NoticeID = hb_util:human_id(hb_message:id(Notice, signed, Opts)),
-        case ledger_assignment(ledger_route(Payment, NodeMsg), NoticeID, 0, Opts) of
-            {ok, Slot, Assignment} ->
+        Process = hb_util:human_id(hb_maps:get(<<"target">>, Notice, undefined, NodeMsg)),
+        case ledger_charge_slot(ledger_route(Payment, NodeMsg), NoticeID, From, Opts) of
+            {ok, Slot} ->
                 {ok, Payment#{
                     <<"status">> => <<"scheduled">>,
-                    <<"ledger-process">> =>
-                        hb_util:human_id(hb_ao:get(<<"process">>, Assignment, Opts)),
+                    <<"ledger-process">> => Process,
                     <<"ledger-slot">> => Slot
                 }};
             Error ->
@@ -2134,58 +2149,6 @@ first_credit_assignment(Payment, NodeMsg) ->
         end
     catch
         Class:Reason -> {error, {Class, Reason}}
-    end.
-
-%% @doc The first assignment of a message in the ledger's schedule, read forward
-%% from `From' one page at a time (the approach of `ledger_charge_slot/4' on
-%% the charge path).
-ledger_assignment(LedgerPath, MessageID, From, Opts) ->
-    SchedulePath =
-        <<(normalize_route(LedgerPath))/binary, "/schedule&from=",
-            (hb_util:bin(From))/binary>>,
-    try hb_ao:resolve(#{ <<"path">> => SchedulePath }, Opts) of
-        {ok, Schedule} ->
-            Assignments = hb_ao:get(<<"assignments">>, Schedule, #{}, Opts),
-            Page = lists:sort([
-                {Slot, Key}
-             || Key <- hb_maps:keys(Assignments, Opts),
-                Slot <- [assignment_slot(Key)],
-                Slot =/= undefined
-            ]),
-            case [
-                {Slot, Assignment}
-             || {Slot, Key} <- Page,
-                Assignment <- [hb_ao:get(Key, Assignments, Opts)],
-                assignment_body_id(Assignment, Opts) =:= MessageID
-            ] of
-                [{Slot, Assignment} | _] ->
-                    {ok, Slot, Assignment};
-                [] when Page =:= [] ->
-                    {error, {not_scheduled, MessageID}};
-                [] ->
-                    {LastSlot, _} = lists:last(Page),
-                    ledger_assignment(LedgerPath, MessageID, LastSlot + 1, Opts)
-            end;
-        Other ->
-            {error, {ledger_schedule_unavailable, Other}}
-    catch
-        Class:Reason -> {error, {ledger_schedule_unavailable, {Class, Reason}}}
-    end.
-
-assignment_slot(Key) ->
-    try hb_util:int(Key) of
-        Slot when Slot >= 0 -> Slot;
-        _ -> undefined
-    catch
-        _:_ -> undefined
-    end.
-
-assignment_body_id(Assignment, Opts) ->
-    try hb_util:human_id(
-        hb_message:id(hb_ao:get(<<"body">>, Assignment, Opts), signed, Opts)
-    )
-    catch
-        _:_ -> undefined
     end.
 
 wait_for_ledger_credit(Payment, Slot, Deadline, _LastSeen, NodeMsg) ->
@@ -4994,6 +4957,42 @@ ingest_settles_credit_whose_schedule_reply_was_lost_test_() ->
                 {ID1, <<"7">>, <<"prepared">>},
                 {ID2, <<"8">>, <<"scheduled">>}
             ]],
+            ?assertEqual({ok, 50}, ingest_ledger_balance(Opts, Alice))
+        after hb_mock_server:stop(Mock) end
+    end}.
+
+%% An import records the ledger's slot before its Credit-Notice is scheduled,
+%% and a lost-reply retry reads the ledger's schedule only from the next slot:
+%% a record that names a later slot does not find the notice. A record from
+%% before the field existed still searches from slot 0 and settles once.
+ingest_lost_reply_search_starts_after_the_recorded_slot_test_() ->
+    {timeout, 60, fun() ->
+        Alice = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID1 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        ID2 = hb_util:encode(crypto:strong_rand_bytes(32)),
+        {Opts, Mock} = ingest_e2e_fixture(#{
+            <<"7">> => {ID1, Alice, <<"25">>},
+            <<"8">> => {ID2, Alice, <<"25">>}
+        }, #{ <<"seed">> => 1 }, false),
+        try
+            % Another import moves the ledger past its first slots.
+            ?assertMatch({ok, #{ <<"status">> := <<"imported">> }},
+                ingest(#{}, ingest_request(ID2, <<"8">>, Alice), Opts)),
+            Req = ingest_request(ID1, <<"7">>, Alice),
+            {ok, Payment} = verify(#{}, Req, Opts),
+            Key = payment_key(Payment),
+            {ok, Pending} = prepare_payment_import(Payment, Opts),
+            Before = maps:get(<<"ledger-slot-before">>, Pending),
+            ?assert(is_integer(Before) andalso Before >= 1),
+            {ok, _LostReply} = schedule_credit_notice(Pending, Opts),
+            ok = store_import(Key, Pending#{ <<"ledger-slot-before">> => Before + 1 }, Opts),
+            ?assertMatch({error, #{ <<"status">> := 503 }}, ingest(#{}, Req, Opts)),
+            ?assertMatch({ok, #{ <<"status">> := <<"prepared">> }}, load_import(Key, Opts)),
+            ok = store_import(Key, maps:remove(<<"ledger-slot-before">>, Pending), Opts),
+            ?assertMatch({ok, #{ <<"status">> := <<"imported">>,
+                <<"ledger-slot">> := Slot }} when Slot > Before, ingest(#{}, Req, Opts)),
+            ?assertMatch({ok, #{ <<"status">> := <<"already-imported">> }},
+                ingest(#{}, Req, Opts)),
             ?assertEqual({ok, 50}, ingest_ledger_balance(Opts, Alice))
         after hb_mock_server:stop(Mock) end
     end}.
