@@ -2945,12 +2945,8 @@ now_ms() -> erlang:system_time(millisecond).
 %% Unsettled = charges not yet in a batch + batches not yet reflected in the
 %% cached balance.
 deferred_unsettled(Route, Account) ->
-    Pending =
-        lists:sum(
-            [N || [N] <- ets:match(deferred_table(),
-                {{pending, Route, Account, '_'}, '$1'})]
-        ),
-    Pending + deferred_counter({inflight, Route, Account}).
+    deferred_counter({pending_total, Route, Account})
+        + deferred_counter({inflight, Route, Account}).
 
 deferred_balance(Base, LedgerPath, Account, Req, NodeMsg) ->
     Route = normalize_route(LedgerPath),
@@ -3060,6 +3056,7 @@ deferred_charge(LedgerPath, Account, Recipient, Quantity, Req, NodeMsg) ->
             %% The leg has run, so it owes its price. Admission bounds how
             %% far a payer can go past its balance; the ledger keeps the debt.
             deferred_add({pending, Route, Account, Recipient}, Quantity),
+            deferred_add({pending_total, Route, Account}, Quantity),
             deferred_release_hold(Route, Account, Key),
             ets:insert(T, {{active, Route, Account}, now_ms()}),
             {ok, #{
@@ -3170,6 +3167,7 @@ settle_locked(LedgerPath, Route, NodeMsg) ->
                             when Q > 0 ->
                         deferred_add(K, -Q),
                         deferred_add({inflight, Route, Account}, Q),
+                        deferred_add({pending_total, Route, Account}, -Q),
                         Seq = maps:get(<<"seq">>, OB) + 1,
                         Batch = #{
                             <<"batch">> => Seq,
