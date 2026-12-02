@@ -9,7 +9,7 @@
 -module(dev_aopayment).
 -implements(<<"ao-payment@1.13">>).
 -export([device_info/0, ingest/3, verify/3, withdraw/3, balance/3, charge/3,
-    settle/3]).
+    settle/3, start/3]).
 -include_lib("hb/include/hb.hrl").
 
 -ifdef(TEST).
@@ -31,7 +31,7 @@
 %% @doc Public AO payment operations exposed to the resolver.
 device_info() ->
     #{exports => [<<"ingest">>, <<"verify">>, <<"withdraw">>,
-        <<"balance">>, <<"charge">>, <<"settle">>]}.
+        <<"balance">>, <<"charge">>, <<"settle">>, <<"start">>]}.
 
 %% @doc Verify and import an AO token payment into the local ledger.
 ingest(Base, Req, NodeMsg) ->
@@ -3108,15 +3108,43 @@ deferred_charge(LedgerPath, Account, Recipient, Quantity, Req, NodeMsg) ->
             }}
     end.
 
-%% Ask cron@1.0 to call settle every interval. Once per VM; cron@1.0 also
-%% keeps one worker per identical request.
+%% Boot and watchdog. `start/3' (an `on.start' hook) waits for the HTTP
+%% server, reloads stored batches as unsettled and asks cron@1.0 to call
+%% settle every interval. Without the hook, the first admission does the same.
+%% An admission that finds no settle for 3 intervals registers cron again.
 ensure_deferred_settler(LedgerPath, NodeMsg) ->
     T = deferred_table(),
-    case ets:insert_new(T, {settler_started, now_ms()}) of
+    Route = normalize_route(LedgerPath),
+    case ets:member(T, {booted, Route}) of
+        false ->
+            deferred_boot(LedgerPath, NodeMsg, true);
+        true ->
+            Interval = deferred_interval(NodeMsg),
+            Now = now_ms(),
+            Last = erlang:max(
+                deferred_time({last_settle, Route}),
+                deferred_time({cron_registered, Route})
+            ),
+            case Now - Last > 3 * Interval of
+                true -> deferred_register_cron(Route, NodeMsg);
+                false -> ok
+            end
+    end.
+
+deferred_time(Key) ->
+    case ets:lookup(deferred_table(), Key) of
+        [{_, Ms}] when is_integer(Ms) -> Ms;
+        _ -> 0
+    end.
+
+%% Reload stored batches (once per VM and ledger) and register the cron.
+deferred_boot(LedgerPath, NodeMsg, RegisterCron) ->
+    T = deferred_table(),
+    Route = normalize_route(LedgerPath),
+    case ets:insert_new(T, {{booted, Route}, now_ms()}) of
         false ->
             ok;
         true ->
-            Route = normalize_route(LedgerPath),
             %% Batches stored before a restart are unsettled until pushed.
             case deferred_outbox_read(Route, NodeMsg) of
                 {ok, #{ <<"batches">> := Batches }} ->
@@ -3129,28 +3157,78 @@ ensure_deferred_settler(LedgerPath, NodeMsg) ->
                 _ ->
                     ok
             end,
-            Interval = deferred_interval(NodeMsg),
-            CronReq = #{
-                <<"path">> => <<"every">>,
-                <<"interval">> =>
-                    <<(integer_to_binary(Interval))/binary, "-milliseconds">>,
-                <<"cron-path">> =>
-                    <<"/~", (device_name())/binary, "/settle">>
-            },
-            spawn(
-                fun() ->
-                    Res = hb_ao:resolve(
-                        #{ <<"device">> => <<"cron@1.0">> },
-                        CronReq,
-                        NodeMsg
-                    ),
-                    ?event(payment, {ao_payment_settler_started, Res})
-                end
-            ),
+            case RegisterCron of
+                true -> deferred_register_cron(Route, NodeMsg);
+                false -> ok
+            end
+    end.
+
+deferred_register_cron(Route, NodeMsg) ->
+    ets:insert(deferred_table(), {{cron_registered, Route}, now_ms()}),
+    Interval = deferred_interval(NodeMsg),
+    CronReq = #{
+        <<"path">> => <<"every">>,
+        <<"interval">> =>
+            <<(integer_to_binary(Interval))/binary, "-milliseconds">>,
+        <<"cron-path">> => <<"/~", (device_name())/binary, "/settle">>,
+        <<"settle-authority">> => settle_authority(NodeMsg)
+    },
+    spawn(
+        fun() ->
+            Res = hb_ao:resolve(#{ <<"device">> => <<"cron@1.0">> }, CronReq, NodeMsg),
+            ?event(payment, {ao_payment_settler_registered, Res})
+        end
+    ),
+    ok.
+
+%% @doc `on.start' hook: boot deferred settlement once the server is up.
+%% The node message is returned unchanged.
+start(Base, Req, NodeMsg) ->
+    Body = direct_get(<<"body">>, Req),
+    try start_boot(Base, Body, NodeMsg)
+    catch Class:Reason -> ?event(warning, {ao_payment_start_hook_failed, Class, Reason})
+    end,
+    {ok, #{ <<"body">> => Body }}.
+
+start_boot(_Base, Body, NodeMsg) ->
+    BootOpts = case is_map(Body) of true -> Body; false -> NodeMsg end,
+    case {deferred_interval(BootOpts), configured_ledger_path(BootOpts)} of
+        {Interval, LedgerPath} when Interval > 0, LedgerPath =/= undefined ->
+            Wallet = hb_opts:get(priv_wallet, no_wallet, BootOpts),
+            ServerID = hb_util:human_id(ar_wallet:to_address(Wallet)),
+            deferred_table(),
+            spawn(fun() -> boot_when_serving(ServerID, LedgerPath, 1200) end);
+        _ ->
             ok
     end.
 
+boot_when_serving(_ServerID, _LedgerPath, 0) ->
+    ?event(warning, {ao_payment_boot_gave_up, server_not_serving});
+boot_when_serving(ServerID, LedgerPath, Tries) ->
+    Opts = try cowboy:get_env(ServerID, node_msg, no_node_msg) catch _:_ -> no_node_msg end,
+    case is_map(Opts) of
+        true -> deferred_boot(LedgerPath, Opts, true);
+        false -> timer:sleep(250), boot_when_serving(ServerID, LedgerPath, Tries - 1)
+    end.
+
 device_name() -> <<"ao-payment@1.13">>.
+
+%% Settle is refused unless the request carries a message signed by this
+%% node (the cron request carries one; it never leaves the node).
+settle_authority(NodeMsg) ->
+    hb_message:commit(#{ <<"ao-payment">> => <<"settle">> }, wallet_opts(NodeMsg)).
+
+settle_authorized(Req, NodeMsg) ->
+    case direct_get(<<"settle-authority">>, Req) of
+        Token when is_map(Token) ->
+            NodeAddress = normalize_target(maps:get(operator, wallet_opts(NodeMsg))),
+            Allowed = lists:usort([NodeAddress | withdraw_authorized_signers(#{}, NodeMsg)]),
+            direct_get(<<"ao-payment">>, Token) =:= <<"settle">> andalso
+                [S || S <- verified_message_signers(Token, NodeMsg),
+                    lists:member(S, Allowed)] =/= [];
+        _ ->
+            false
+    end.
 
 deferred_outbox_path(Route) -> state_path(<<"settlement-outbox">>, Route).
 
@@ -3162,14 +3240,25 @@ deferred_outbox_read(Route, NodeMsg) ->
     ).
 
 deferred_outbox_write(Route, Outbox, NodeMsg) ->
-    commit_intent(
-        persistent_state_write(deferred_outbox_path(Route), Outbox, NodeMsg),
-        NodeMsg
-    ).
+    case outbox_write_fault() of
+        true -> {error, injected_outbox_write_fault};
+        false ->
+            commit_intent(
+                persistent_state_write(deferred_outbox_path(Route), Outbox, NodeMsg),
+                NodeMsg
+            )
+    end.
+
+-ifdef(TEST).
+outbox_write_fault() -> get(ao_payment_outbox_write_fault) =:= true.
+-else.
+outbox_write_fault() -> false.
+-endif.
 
 %% @doc Settle every payer's unsettled charges: one ledger charge per payer
-%% and recipient per run. `cron@1.0' calls this; a manual call is harmless.
-settle(Base, _Req, NodeMsg) ->
+%% and recipient per run. Only this node may call it (cron@1.0 does), at most
+%% once per half interval.
+settle(Base, Req, NodeMsg) ->
     case {deferred_interval(NodeMsg), ledger_path(Base, NodeMsg)} of
         {0, _} ->
             withdraw_error(404, <<"Deferred settlement is off.">>);
@@ -3177,70 +3266,109 @@ settle(Base, _Req, NodeMsg) ->
             payment_import_error(
                 500, <<"Missing AO payment ledger path.">>, missing_ledger_path
             );
-        {_, LedgerPath} ->
-            Route = normalize_route(LedgerPath),
-            Lock = {{?MODULE, node(), settle, Route}, self()},
-            case global:trans(
-                Lock,
-                fun() -> settle_locked(LedgerPath, Route, NodeMsg) end,
-                [node()],
-                0
-            ) of
-                aborted ->
-                    {ok, #{ <<"status">> => <<"busy">> }};
-                Result ->
-                    Result
+        {Interval, LedgerPath} ->
+            case settle_authorized(Req, NodeMsg) of
+                false ->
+                    withdraw_error(403, <<"Only this node settles.">>);
+                true ->
+                    Route = normalize_route(LedgerPath),
+                    Lock = {{?MODULE, node(), settle, Route}, self()},
+                    case global:trans(
+                        Lock,
+                        fun() ->
+                            case now_ms() - deferred_time({last_settle, Route})
+                                    < Interval div 2 of
+                                true -> {ok, #{ <<"status">> => <<"too-soon">> }};
+                                false -> settle_locked(LedgerPath, Route, NodeMsg)
+                            end
+                        end,
+                        [node()],
+                        0
+                    ) of
+                        aborted -> {ok, #{ <<"status">> => <<"busy">> }};
+                        Result -> Result
+                    end
             end
+    end.
+
+ledger_current_slot(LedgerPath, NodeMsg) ->
+    try
+        {ok, Raw} = hb_ao:resolve(
+            #{ <<"path">> => <<(normalize_route(LedgerPath))/binary, "/slot/current">> },
+            ledger_resolve_opts(NodeMsg)
+        ),
+        hb_util:int(Raw)
+    catch _:_ -> undefined
     end.
 
 settle_locked(LedgerPath, Route, NodeMsg) ->
     T = deferred_table(),
     Started = now_ms(),
+    ets:insert(T, {{last_settle, Route}, Started}),
     case deferred_outbox_read(Route, NodeMsg) of
         {error, Reason} ->
             payment_import_error(
                 500, <<"Unable to read the settlement outbox.">>, Reason
             );
         {ok, Outbox0} ->
-            %% 1. Move each payer's unsettled charges into a new batch.
-            Pending = ets:match_object(T, {{pending, Route, '_', '_'}, '_'}),
-            {Outbox1, New} =
+            %% 1. Cut a batch for each payer with unsettled charges, unless
+            %% that payer still has a stored batch: its charges keep accruing.
+            Kept = [maps:get(<<"account">>, B) || B <- maps:get(<<"batches">>, Outbox0)],
+            Snapshot = [
+                {K, Q}
+             || {{pending, _, Account, _} = K, Q} <-
+                    ets:match_object(T, {{pending, Route, '_', '_'}, '_'}),
+                Q > 0,
+                not lists:member(Account, Kept)
+            ],
+            SlotBefore = ledger_current_slot(LedgerPath, NodeMsg),
+            {Outbox1, NewBatches} =
                 lists:foldl(
-                    fun({{pending, _, Account, Recipient} = K, Q}, {OB, Acc})
-                            when Q > 0 ->
-                        deferred_add(K, -Q),
-                        deferred_add({inflight, Route, Account}, Q),
-                        deferred_add({pending_total, Route, Account}, -Q),
+                    fun({{pending, _, Account, Recipient}, Q}, {OB, New}) ->
                         Seq = maps:get(<<"seq">>, OB) + 1,
-                        Batch = #{
+                        Batch0 = #{
                             <<"batch">> => Seq,
                             <<"account">> => Account,
                             <<"recipient">> => Recipient,
                             <<"quantity">> => Q
                         },
+                        Batch1 = case SlotBefore of
+                            undefined -> Batch0;
+                            _ -> Batch0#{ <<"ledger-slot-before">> => SlotBefore }
+                        end,
+                        Batch = Batch1#{ <<"message">> => batch_message(Batch0, NodeMsg) },
                         {OB#{
                             <<"seq">> => Seq,
                             <<"batches">> => maps:get(<<"batches">>, OB) ++ [Batch]
-                        }, Acc + 1};
-                       (_, Acc) ->
-                        Acc
+                        }, [Batch | New]}
                     end,
-                    {Outbox0, 0},
-                    Pending
+                    {Outbox0, []},
+                    Snapshot
                 ),
-            %% 2. Sign each new batch and store it before anything is pushed.
-            Signed =
-                [ case is_map(maps:get(<<"message">>, B, undefined)) of
-                      true -> B;
-                      false -> B#{ <<"message">> => batch_message(B, NodeMsg) }
-                  end
-                || B <- maps:get(<<"batches">>, Outbox1) ],
-            Outbox2 = Outbox1#{ <<"batches">> => Signed },
-            case deferred_outbox_write(Route, Outbox2, NodeMsg) of
-                ok ->
-                    settle_push(LedgerPath, Route, Outbox2, New, Started, NodeMsg);
-                Error ->
-                    Error
+            %% 2. Store the signed batches. Only then do the charges count as
+            %% in flight; a failed write leaves every counter as it was.
+            case NewBatches of
+                [] -> settle_push(LedgerPath, Route, Outbox1, 0, Started, NodeMsg);
+                _ ->
+                    case deferred_outbox_write(Route, Outbox1, NodeMsg) of
+                        ok ->
+                            lists:foreach(
+                                fun({{pending, _, Account, _} = K, Q}) ->
+                                    deferred_add(K, -Q),
+                                    deferred_add({pending_total, Route, Account}, -Q),
+                                    deferred_add({inflight, Route, Account}, Q)
+                                end,
+                                Snapshot
+                            ),
+                            settle_push(
+                                LedgerPath, Route, Outbox1, length(NewBatches),
+                                Started, NodeMsg
+                            );
+                        {error, WriteError} ->
+                            payment_import_error(
+                                500, <<"Unable to store the settlement batches.">>, WriteError
+                            )
+                    end
             end
     end.
 
@@ -3264,29 +3392,68 @@ batch_message(#{ <<"account">> := A, <<"recipient">> := R,
             {error, {ledger_identity_unavailable, format_reason(Other)}}
     end.
 
-settle_push(LedgerPath, Route, Outbox, New, Started, NodeMsg) ->
-    {Done, Kept} =
-        lists:foldl(
-            fun(#{ <<"message">> := Msg } = B, {D, K}) when is_map(Msg) ->
+%% A batch is paid only when the ledger's own history shows its debit (1.12's
+%% proof rule). A batch already in the ledger's schedule is never pushed again.
+%% A batch the ledger scheduled but did not apply is kept as `refused' and its
+%% credit stays held; it is not pushed again.
+settle_batch(LedgerPath, #{ <<"message">> := Msg, <<"account">> := A,
+        <<"recipient">> := R, <<"quantity">> := Q } = B, NodeMsg) when is_map(Msg) ->
+    Opts = ledger_resolve_opts(NodeMsg),
+    ID = hb_util:human_id(hb_message:id(Msg, signed, Opts)),
+    From = maps:get(<<"ledger-slot-before">>, B, -1) + 1,
+    Entry = #{ <<"ledger-charge">> => Msg,
+        <<"ledger-slot-before">> => maps:get(<<"ledger-slot-before">>, B, -1) },
+    Proof = fun() -> confirm_charge_debit(A, R, Q, Entry, undefined, NodeMsg) end,
+    Verdict = fun
+        (ok) -> done;
+        ({error, {ledger_debit_not_confirmed, {ledger_charge_not_applied, _, _}}}) -> refused;
+        ({error, Reason}) -> {keep, Reason}
+    end,
+    case maps:get(<<"status">>, B, <<"stored">>) of
+        <<"refused">> ->
+            refused;
+        _ ->
+            case ledger_charge_slot(LedgerPath, ID, From, Opts) of
+                {ok, _Slot} ->
+                    Verdict(Proof());
+                {error, {ledger_charge_not_scheduled, _}} ->
                     case apply_ledger_charge(#{}, LedgerPath, Msg, NodeMsg) of
-                        {ok, _} -> {[B | D], K};
-                        Err ->
-                            ?event(payment, {settle_push_failed, B, Err}),
-                            {D, [B | K]}
+                        {ok, _Reply} -> Verdict(Proof());
+                        PushError -> {keep, PushError}
                     end;
-               (B, {D, K}) ->
-                    {D, [B | K]}
+                {error, Reason} ->
+                    {keep, Reason}
+            end
+    end;
+settle_batch(_LedgerPath, _B, _NodeMsg) ->
+    {keep, unsigned_batch}.
+
+settle_push(LedgerPath, Route, Outbox, New, Started, NodeMsg) ->
+    {Done, Kept, Refused} =
+        lists:foldl(
+            fun(B, {D, K, Rf}) ->
+                case settle_batch(LedgerPath, B, NodeMsg) of
+                    done -> {[B | D], K, Rf};
+                    refused -> {D, [B#{ <<"status">> => <<"refused">> } | K], Rf + 1};
+                    {keep, Reason} ->
+                        ?event(payment, {settle_batch_kept, maps:get(<<"batch">>, B), Reason}),
+                        {D, [B | K], Rf}
+                end
             end,
-            {[], []},
+            {[], [], 0},
             maps:get(<<"batches">>, Outbox)
         ),
-    ok = case deferred_outbox_write(
-            Route, Outbox#{ <<"batches">> => lists:reverse(Kept) }, NodeMsg) of
-        ok -> ok;
-        WErr -> ?event(payment, {settle_outbox_write_failed, WErr}), ok
+    case Done =:= [] andalso Refused =:= 0 of
+        true -> ok;
+        false ->
+            case deferred_outbox_write(
+                    Route, Outbox#{ <<"batches">> => lists:reverse(Kept) }, NodeMsg) of
+                ok -> ok;
+                WErr -> ?event(payment, {settle_outbox_write_failed, WErr})
+            end
     end,
-    %% 3. Read every active payer's balance again. A pushed batch stops
-    %% counting as unsettled only once the balance that includes it is cached.
+    %% 3. Read every active payer's balance again. A paid batch stops counting
+    %% as unsettled only once the balance that includes it is cached.
     Refreshed = settle_refresh(LedgerPath, Route, Done, NodeMsg),
     settle_expire(Route),
     {ok, #{
@@ -3296,6 +3463,7 @@ settle_push(LedgerPath, Route, Outbox, New, Started, NodeMsg) ->
         <<"pushed-quantity">> =>
             lists:sum([maps:get(<<"quantity">>, B) || B <- Done]),
         <<"kept">> => length(Kept),
+        <<"refused">> => length([B || #{ <<"status">> := <<"refused">> } = B <- Kept]),
         <<"refreshed">> => Refreshed,
         <<"duration-ms">> => now_ms() - Started
     }}.
@@ -3366,7 +3534,11 @@ settle_expire(Route) ->
     ),
     ets:select_delete(
         T,
-        [{{{charged, Route, '_'}, '$1'}, [{'<', '$1', Now}], [true]}]
+        [{{{charged, Route, '_'}, '$1'}, [{'<', '$1', Now}], [true]},
+         {{{pending, Route, '_', '_'}, 0}, [], [true]},
+         {{{pending_total, Route, '_'}, 0}, [], [true]},
+         {{{held, Route, '_'}, 0}, [], [true]},
+         {{{inflight, Route, '_'}, 0}, [], [true]}]
     ),
     ok.
 
