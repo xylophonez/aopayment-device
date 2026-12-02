@@ -3056,15 +3056,18 @@ deferred_release_hold(Route, Account, Key) ->
 deferred_cached_balance(Route, LedgerPath, Account, NodeMsg) ->
     T = deferred_table(),
     ets:insert(T, {{active, Route, Account}, now_ms()}),
+    Gen = deferred_counter(balance_generation),
     case ets:lookup(T, {balance, Route, Account}) of
-        [{_, Balance}] ->
+        [{_, {Balance, Gen}}] ->
             {ok, Balance};
-        [] ->
+        _ ->
+            %% A read that started before a top-up must not be cached after
+            %% it: the value carries the generation it was read under.
             case read_p4_ledger_balance_at(
                 LedgerPath, Account, ledger_resolve_opts(NodeMsg)
             ) of
                 {ok, Balance} ->
-                    ets:insert(T, {{balance, Route, Account}, Balance}),
+                    ets:insert(T, {{balance, Route, Account}, {Balance, Gen}}),
                     {ok, Balance};
                 Error ->
                     Error
@@ -3307,11 +3310,12 @@ settle_refresh(LedgerPath, Route, Done, NodeMsg) ->
         ),
     lists:foldl(
         fun(Account, N) ->
+            Gen = deferred_counter(balance_generation),
             case read_p4_ledger_balance_at(
                 LedgerPath, Account, ledger_resolve_opts(NodeMsg)
             ) of
                 {ok, Balance} ->
-                    ets:insert(T, {{balance, Route, Account}, Balance}),
+                    ets:insert(T, {{balance, Route, Account}, {Balance, Gen}}),
                     settle_release_inflight(Route, Account, Done),
                     case ets:lookup(T, {active, Route, Account}) of
                         [{_, Seen}] when Now - Seen > 600000 ->
@@ -3370,7 +3374,7 @@ settle_expire(Route) ->
 deferred_forget_balances() ->
     case ets:whereis(?DEFERRED_TABLE) of
         undefined -> ok;
-        _ -> ets:match_delete(?DEFERRED_TABLE, {{balance, '_', '_'}, '_'}), ok
+        _ -> deferred_add(balance_generation, 1), ok
     end.
 
 -ifdef(TEST).
