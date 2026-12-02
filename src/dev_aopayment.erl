@@ -3251,10 +3251,12 @@ deferred_outbox_write(Route, Outbox, NodeMsg) ->
             )
     end.
 
+outbox_write_fault() -> test_fault(ao_payment_outbox_write_fault).
+
 -ifdef(TEST).
-outbox_write_fault() -> get(ao_payment_outbox_write_fault) =:= true.
+test_fault(Name) -> get(Name) =:= true.
 -else.
-outbox_write_fault() -> false.
+test_fault(_Name) -> false.
 -endif.
 
 %% @doc Settle every payer's unsettled charges: one ledger charge per payer
@@ -3294,6 +3296,12 @@ settle(Base, Req, NodeMsg) ->
     end.
 
 ledger_current_slot(LedgerPath, NodeMsg) ->
+    case test_fault(ao_payment_slot_fault) of
+        true -> undefined;
+        false -> ledger_current_slot_read(LedgerPath, NodeMsg)
+    end.
+
+ledger_current_slot_read(LedgerPath, NodeMsg) ->
     try
         {ok, Raw} = hb_ao:resolve(
             #{ <<"path">> => <<(normalize_route(LedgerPath))/binary, "/slot/current">> },
@@ -3315,18 +3323,24 @@ settle_locked(LedgerPath, Route, NodeMsg) ->
         {ok, Outbox0} ->
             %% 1. Cut a batch for each payer with unsettled charges, unless
             %% that payer still has a stored batch: its charges keep accruing.
-            Kept = [maps:get(<<"account">>, B) || B <- maps:get(<<"batches">>, Outbox0)],
-            Snapshot = [
-                {K, Q}
-             || {{pending, _, Account, _} = K, Q} <-
-                    ets:match_object(T, {{pending, Route, '_', '_'}, '_'}),
-                Q > 0,
-                not lists:member(Account, Kept)
-            ],
+            Kept = [maps:get(<<"account">>, B) || B <- maps:get(<<"batches">>, Outbox0),
+                maps:get(<<"status">>, B, <<"stored">>) =/= <<"refused">>],
+            %% Without the ledger's current slot a batch could not be proven
+            %% cheaply later, so no batch is cut this run.
             SlotBefore = ledger_current_slot(LedgerPath, NodeMsg),
-            {Outbox1, NewBatches} =
+            Snapshot = case SlotBefore of
+                undefined -> [];
+                _ ->
+                    [{K, Q}
+                     || {{pending, _, Account, _} = K, Q} <-
+                            ets:match_object(T, {{pending, Route, '_', '_'}, '_'}),
+                        Q > 0,
+                        not lists:member(Account, Kept)]
+            end,
+            %% A payer whose batch cannot be signed keeps its charges pending.
+            {Outbox1, NewBatches, Moved} =
                 lists:foldl(
-                    fun({{pending, _, Account, Recipient}, Q}, {OB, New}) ->
+                    fun({{pending, _, Account, Recipient}, Q} = Entry, {OB, New, Mv}) ->
                         Seq = maps:get(<<"seq">>, OB) + 1,
                         Batch0 = #{
                             <<"batch">> => Seq,
@@ -3334,17 +3348,22 @@ settle_locked(LedgerPath, Route, NodeMsg) ->
                             <<"recipient">> => Recipient,
                             <<"quantity">> => Q
                         },
-                        Batch1 = case SlotBefore of
-                            undefined -> Batch0;
-                            _ -> Batch0#{ <<"ledger-slot-before">> => SlotBefore }
-                        end,
-                        Batch = Batch1#{ <<"message">> => batch_message(Batch0, NodeMsg) },
-                        {OB#{
-                            <<"seq">> => Seq,
-                            <<"batches">> => maps:get(<<"batches">>, OB) ++ [Batch]
-                        }, [Batch | New]}
+                        case batch_message(Batch0, NodeMsg) of
+                            Msg when is_map(Msg) ->
+                                Batch = Batch0#{
+                                    <<"ledger-slot-before">> => SlotBefore,
+                                    <<"message">> => Msg
+                                },
+                                {OB#{
+                                    <<"seq">> => Seq,
+                                    <<"batches">> => maps:get(<<"batches">>, OB) ++ [Batch]
+                                }, [Batch | New], [Entry | Mv]};
+                            SignError ->
+                                ?event(payment, {settle_batch_not_signed, Account, SignError}),
+                                {OB, New, Mv}
+                        end
                     end,
-                    {Outbox0, []},
+                    {Outbox0, [], []},
                     Snapshot
                 ),
             %% 2. Store the signed batches. Only then do the charges count as
@@ -3360,7 +3379,7 @@ settle_locked(LedgerPath, Route, NodeMsg) ->
                                     deferred_add({pending_total, Route, Account}, -Q),
                                     deferred_add({inflight, Route, Account}, Q)
                                 end,
-                                Snapshot
+                                Moved
                             ),
                             settle_push(
                                 LedgerPath, Route, Outbox1, length(NewBatches),
@@ -3376,7 +3395,10 @@ settle_locked(LedgerPath, Route, NodeMsg) ->
 
 batch_message(#{ <<"account">> := A, <<"recipient">> := R,
         <<"quantity">> := Q, <<"batch">> := Seq }, NodeMsg) ->
-    case configured_payment_ledger(configured_ledger_path(NodeMsg), NodeMsg) of
+    case test_fault(ao_payment_batch_sign_fault) orelse
+            configured_payment_ledger(configured_ledger_path(NodeMsg), NodeMsg) of
+        true ->
+            {error, injected_batch_sign_fault};
         {ok, Ledger} when ?IS_ID(Ledger) ->
             %% The batch number makes two equal batches different messages.
             hb_message:commit(
@@ -7084,8 +7106,8 @@ deferred_settle_authority_and_spacing_test_() ->
     end}.
 
 %% The ledger takes the push but does not apply the charge: the batch is kept
-%% (refused), its credit stays held, it is not pushed again, and the payer's
-%% newer charges accrue without a new batch.
+%% (refused), its credit stays held and it is not pushed again. A refused batch
+%% does not block the payer's later batches.
 deferred_unconfirmed_batch_is_kept_test_() ->
     {timeout, 90, fun() ->
         #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
@@ -7119,9 +7141,39 @@ deferred_unconfirmed_batch_is_kept_test_() ->
         {ok, _} = Charge(Req, 10),
         SlotBefore = ledger_current_slot(Ledger, Opts),
         R2 = deferred_settle(Opts),
-        ?assertMatch(#{ <<"new-batches">> := 0, <<"pushed">> := 0, <<"refused">> := 1 }, R2),
-        ?assertEqual(SlotBefore, ledger_current_slot(Ledger, Opts)),
-        ?assertEqual(10, deferred_counter({pending_total, Route, Payer}))
+        ?assertMatch(#{ <<"new-batches">> := 1, <<"pushed">> := 1,
+            <<"pushed-quantity">> := 10, <<"refused">> := 1 }, R2),
+        %% One new slot: the new batch. The refused batch was not pushed again.
+        ?assertEqual(SlotBefore + 1, ledger_current_slot(Ledger, Opts)),
+        ?assertEqual(0, deferred_counter({pending_total, Route, Payer})),
+        ?assertEqual({ok, 90}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual(30, deferred_counter({inflight, Route, Payer}))
+    end}.
+
+%% A batch that cannot be signed is never stored; its charges stay pending.
+%% Without the ledger's current slot no batch is cut.
+deferred_unsigned_or_unslotted_batch_stays_pending_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W, route := Route } = deferred_test_node(100, 10),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        Req = deferred_request(W, 1),
+        {ok, 10} = Hold(Req),
+        {ok, _} = Charge(Req, 10),
+        put(ao_payment_batch_sign_fault, true),
+        R1 = deferred_settle(Opts),
+        erase(ao_payment_batch_sign_fault),
+        ?assertMatch(#{ <<"new-batches">> := 0, <<"pushed">> := 0 }, R1),
+        ?assertEqual({ok, #{ <<"seq">> => 0, <<"batches">> => [] }}, deferred_outbox_read(Route, Opts)),
+        ?assertEqual(10, deferred_counter({pending_total, Route, Payer})),
+        put(ao_payment_slot_fault, true),
+        R2 = deferred_settle(Opts),
+        erase(ao_payment_slot_fault),
+        ?assertMatch(#{ <<"new-batches">> := 0 }, R2),
+        ?assertEqual(10, deferred_counter({pending_total, Route, Payer})),
+        ?assertMatch(#{ <<"new-batches">> := 1, <<"pushed-quantity">> := 10 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 90}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
     end}.
 
 %% A failed outbox write loses no charge and moves nothing in flight.
