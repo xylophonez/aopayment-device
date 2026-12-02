@@ -3238,9 +3238,18 @@ settle_authorized(Req, NodeMsg) ->
     SignedBy = fun(Msg) ->
         [S || S <- verified_message_signers(Msg, NodeMsg), lists:member(S, Allowed)] =/= []
     end,
-    case direct_get(<<"settle-authority">>, Req) of
-        Token when is_map(Token) ->
-            direct_get(<<"ao-payment">>, Token) =:= <<"settle">> andalso SignedBy(Token);
+    %% Over HTTP the token arrives as a nested message, possibly not yet
+    %% loaded; its own commitment survives the request's encoding.
+    Token = case direct_get(<<"settle-authority">>, Req) of
+        undefined -> undefined;
+        Raw ->
+            try hb_cache:ensure_all_loaded(Raw, NodeMsg)
+            catch _:_ -> undefined
+            end
+    end,
+    case Token of
+        T when is_map(T) ->
+            direct_get(<<"ao-payment">>, T) =:= <<"settle">> andalso SignedBy(T);
         _ ->
             has_commitments(Req) andalso SignedBy(Req)
     end.
@@ -7109,6 +7118,14 @@ deferred_settle_authority_and_spacing_test_() ->
         %% The operator may settle with a request it signs.
         ?assertMatch({ok, #{ <<"status">> := <<"settled">> }},
             settle(#{}, hb_message:commit(#{ <<"path">> => <<"settle">> }, Opts), Opts)),
+        ets:delete(deferred_table(), {last_settle, Route}),
+        %% The operator's token survives the request's HTTP encoding, as the
+        %% drain helper sends it.
+        Wire = hb_message:convert(
+            #{ <<"path">> => <<"settle">>, <<"settle-authority">> => settle_authority(Opts) },
+            <<"httpsig@1.0">>, Opts),
+        Decoded = hb_message:convert(Wire, <<"structured@1.0">>, <<"httpsig@1.0">>, Opts),
+        ?assertMatch({ok, #{ <<"status">> := <<"settled">> }}, settle(#{}, Decoded, Opts)),
         ets:delete(deferred_table(), {last_settle, Route}),
         ?assertMatch(#{ <<"status">> := <<"settled">> }, deferred_settle(Opts)),
         Auth = #{ <<"settle-authority">> => settle_authority(Opts) },
