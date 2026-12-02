@@ -3185,10 +3185,23 @@ deferred_register_cron(Route, NodeMsg) ->
 %% The node message is returned unchanged.
 start(Base, Req, NodeMsg) ->
     Body = direct_get(<<"body">>, Req),
-    try start_boot(Base, Body, NodeMsg)
-    catch Class:Reason -> ?event(warning, {ao_payment_start_hook_failed, Class, Reason})
+    case is_start_hook_caller(Req, NodeMsg) of
+        true ->
+            try start_boot(Base, Body, NodeMsg)
+            catch Class:Reason -> ?event(warning, {ao_payment_start_hook_failed, Class, Reason})
+            end;
+        false ->
+            ok
     end,
     {ok, #{ <<"body">> => Body }}.
+
+%% The kernel runs `on.start' before the node's HTTP server exists, so its
+%% node message has no server reference. A request from the wire always has
+%% one. A kernel that marks hook calls (`priv/hook-caller', as p4 checks) is
+%% also accepted.
+is_start_hook_caller(Req, NodeMsg) ->
+    hb_private:get(<<"hook-caller">>, Req, not_found, NodeMsg) =:= <<"kernel">>
+        orelse hb_opts:get(http_server, no_server_ref, NodeMsg) =:= no_server_ref.
 
 start_boot(_Base, Body, NodeMsg) ->
     BootOpts = case is_map(Body) of true -> Body; false -> NodeMsg end,
@@ -7225,7 +7238,13 @@ deferred_boot_and_watchdog_test_() ->
         ?assert(deferred_time({cron_registered, Route}) > Old + 1000),
         %% The on.start hook on a second node boots it once it serves.
         #{ opts := Opts2, route := Route2 } = deferred_test_node_unbooted(100, 10),
+        %% Called from a running server (as from the wire): body ignored.
         ?assertMatch({ok, #{ <<"body">> := _ }}, start(#{}, #{ <<"body">> => Opts2 }, Opts2)),
+        timer:sleep(500),
+        ?assertNot(ets:member(deferred_table(), {booted, Route2})),
+        %% Called as the kernel's start hook (no server yet).
+        StartOpts = maps:without([http_server, <<"http-server">>, <<"http_server">>], Opts2),
+        ?assertMatch({ok, #{ <<"body">> := _ }}, start(#{}, #{ <<"body">> => Opts2 }, StartOpts)),
         Booted = fun Wait(0) -> false;
                      Wait(N) ->
                         case ets:member(deferred_table(), {booted, Route2}) of
