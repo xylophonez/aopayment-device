@@ -6788,4 +6788,392 @@ malformed_reservation_cap_http_refusal_names_the_setting_test_() ->
         % The malformed cap never admitted or charged the payer.
         ?assertEqual({ok, Funds}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
     end}.
+%%% Deferred settlement tests (ao-payment-settle-interval-ms > 0).
+
+%% A node in deferred mode. The interval is long and the settler is marked as
+%% started, so no cron@1.0 worker runs: each test calls settle/3 itself.
+deferred_test_node(Balance, Cap) ->
+    Node = deferred_test_node_unbooted(Balance, Cap),
+    #{ route := Route } = Node,
+    ets:insert(deferred_table(), {{booted, Route}, now_ms()}),
+    Node.
+
+deferred_test_node_unbooted(Balance, Cap) ->
+    Node = p4_ledger_node(
+        Balance, Cap, #{ <<"ao-payment-settle-interval-ms">> => 3600000 }
+    ),
+    #{ ledger := Ledger } = Node,
+    Node#{ route => normalize_route(Ledger) }.
+
+deferred_request(PayerWallet, N) ->
+    hb_message:commit(
+        #{ <<"path">> => <<"/paid">>, <<"nonce">> => N },
+        #{ <<"priv-wallet">> => PayerWallet }
+    ).
+
+deferred_hold_fun(Payer, Opts) ->
+    fun(Request) ->
+        balance(#{}, #{ <<"target">> => Payer, <<"request">> => Request }, Opts)
+    end.
+
+%% Admission from its own process, as each request is handled by its own
+%% process on a node. The process stays alive (its request is in flight)
+%% until it is sent `done'.
+deferred_holder(Hold, Request) ->
+    Self = self(),
+    Pid = spawn(fun() ->
+        Self ! {held, self(), Hold(Request)},
+        receive done -> ok end
+    end),
+    receive {held, Pid, Res} -> {Res, Pid} after 30000 -> {timeout, Pid} end.
+
+deferred_charge_fun(Payer, Host, Opts) ->
+    fun(Request, Quantity) ->
+        charge(#{}, hb_message:commit(
+            #{ <<"account">> => Payer, <<"recipient">> => Host,
+                <<"quantity">> => Quantity, <<"request">> => Request },
+            Opts
+        ), Opts)
+    end.
+
+%% Settle as the node's cron does, without the half-interval spacing.
+deferred_settle(Opts) ->
+    Route = normalize_route(configured_ledger_path(Opts)),
+    ets:delete(deferred_table(), {last_settle, Route}),
+    {ok, Res} = settle(#{}, #{ <<"settle-authority">> => settle_authority(Opts) }, Opts),
+    Res.
+
+%% Admission stays inside the credit window: cached balance minus unsettled
+%% charges minus live holds. Nothing reaches the ledger before settle.
+deferred_admission_within_credit_window_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W } = deferred_test_node(100, 10),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        R = [deferred_request(W, N) || N <- lists:seq(1, 12)],
+        ?assertEqual({ok, 10}, Hold(lists:nth(1, R))),
+        ?assertMatch({ok, #{ <<"status">> := <<"accrued">> }}, Charge(lists:nth(1, R), 10)),
+        %% The same request charged again is not counted twice.
+        ?assertMatch(
+            {ok, #{ <<"status">> := <<"already-charged">> }},
+            Charge(lists:nth(1, R), 10)
+        ),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        %% 90 left: nine holds of 10 fit, the tenth does not.
+        Held = [deferred_holder(Hold, Req) || Req <- lists:sublist(R, 2, 10)],
+        ?assertEqual(lists:duplicate(9, {ok, 10}) ++ [{ok, 0}], [H || {H, _} <- Held]),
+        %% The public balance read shows what is left after holds and charges.
+        ?assertEqual(
+            {ok, 0},
+            balance(#{}, #{ <<"request">> => #{ <<"target">> => Payer } }, Opts)
+        ),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        %% Requests that end without a charge free their holds once their
+        %% process is gone, before the next refusal.
+        [begin Pid ! done end || {_, Pid} <- Held],
+        timer:sleep(100),
+        ?assertEqual({ok, 10}, Hold(lists:nth(12, R)))
+    end}.
+
+%% Settle turns every unsettled charge of a payer into one ledger charge.
+deferred_settle_batches_one_charge_per_payer_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W } = deferred_test_node(1000, 10),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        Quantities = [7, 10, 3, 12, 10],
+        lists:foreach(
+            fun({N, Q}) ->
+                Req = deferred_request(W, N),
+                {ok, 10} = Hold(Req),
+                {ok, _} = Charge(Req, Q)
+            end,
+            lists:zip(lists:seq(1, length(Quantities)), Quantities)
+        ),
+        Res = deferred_settle(Opts),
+        ?assertMatch(
+            #{ <<"new-batches">> := 1, <<"pushed">> := 1, <<"kept">> := 0 },
+            Res
+        ),
+        ?assertEqual(42, maps:get(<<"pushed-quantity">>, Res)),
+        ?assertEqual({ok, 958}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 42}, read_p4_ledger_balance_at(Ledger, Host, Opts)),
+        %% Nothing new: nothing is pushed.
+        ?assertMatch(#{ <<"new-batches">> := 0, <<"pushed">> := 0 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 958}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        %% The cache now holds the settled balance and nothing is unsettled.
+        ?assertEqual(
+            {ok, 958},
+            balance(#{}, #{ <<"request">> => #{ <<"target">> => Payer } }, Opts)
+        )
+    end}.
+
+%% A batch stored before a crash is pushed after restart. If the crash came
+%% after the push but before the outbox was updated, the same signed message
+%% is pushed again and the ledger counts it once.
+deferred_crash_between_store_and_push_replays_once_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            route := Route } = deferred_test_node(100, 10),
+        Batch0 = #{
+            <<"batch">> => 1, <<"account">> => Payer,
+            <<"recipient">> => Host, <<"quantity">> => 30
+        },
+        Batch = Batch0#{ <<"message">> => batch_message(Batch0, Opts) },
+        Outbox = #{ <<"seq">> => 1, <<"batches">> => [Batch] },
+        %% Crash after the outbox write, before the push.
+        ok = deferred_outbox_write(Route, Outbox, Opts),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertMatch(#{ <<"pushed">> := 1, <<"pushed-quantity">> := 30 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 70}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, #{ <<"seq">> => 1, <<"batches">> => [] }},
+            deferred_outbox_read(Route, Opts)),
+        %% Crash after the push, before the outbox update: the same message
+        %% is still stored and is pushed again.
+        ok = deferred_outbox_write(Route, Outbox, Opts),
+        ?assertMatch(#{ <<"pushed">> := 1 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 70}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 30}, read_p4_ledger_balance_at(Ledger, Host, Opts)),
+        %% A new batch with the same quantity is a different message and counts.
+        Batch2 = Batch0#{ <<"batch">> => 2 },
+        ok = deferred_outbox_write(
+            Route,
+            #{ <<"seq">> => 2,
+                <<"batches">> => [Batch2#{ <<"message">> => batch_message(Batch2, Opts) }] },
+            Opts
+        ),
+        ?assertMatch(#{ <<"pushed">> := 1 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 40}, read_p4_ledger_balance_at(Ledger, Payer, Opts))
+    end}.
+
+%% A payer that runs dry partway through a window is refused at admission;
+%% legs already admitted are charged in full, including any price above
+%% their hold, and the ledger debit equals the charges.
+deferred_payer_runs_dry_mid_window_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W } = deferred_test_node(100, 40),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        [R1, R2, R3, R4] = [deferred_request(W, N) || N <- lists:seq(1, 4)],
+        {{ok, 40}, P1} = deferred_holder(Hold, R1),
+        {{ok, 40}, P2} = deferred_holder(Hold, R2),
+        %% 20 left, below the 40 reservation: no hold, p4 refuses.
+        {{ok, 20}, P3} = deferred_holder(Hold, R3),
+        ?assertMatch({ok, _}, Charge(R1, 45)),
+        ?assertMatch({ok, _}, Charge(R2, 40)),
+        ?assertEqual({ok, 15}, Hold(R4)),
+        [P ! done || P <- [P1, P2, P3]],
+        ?assertMatch(#{ <<"pushed-quantity">> := 85 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 15}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 85}, read_p4_ledger_balance_at(Ledger, Host, Opts))
+    end}.
+
+%% A top-up is visible on the next admission after `ingest' forgets cached
+%% balances, and a read that started before the top-up is never used after it.
+deferred_topup_generation_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W, route := Route } = deferred_test_node(10, 10),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        [R1, R2, R3, R4] = [deferred_request(W, N) || N <- lists:seq(1, 4)],
+        ?assertEqual({ok, 10}, Hold(R1)),
+        ?assertMatch({ok, _}, Charge(R1, 10)),
+        ?assertMatch(#{ <<"pushed">> := 1 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 0}, Hold(R2)),
+        %% Top-up outside the cache: the host sends the payer 10 on the ledger.
+        {ok, LedgerID} = configured_payment_ledger(configured_ledger_path(Opts), Opts),
+        Transfer = hb_message:commit(
+            #{ <<"target">> => LedgerID, <<"path">> => <<"transfer">>,
+                <<"recipient">> => Payer, <<"quantity">> => 10 },
+            wallet_opts(Opts)
+        ),
+        {ok, _} = apply_ledger_charge(#{}, Ledger, Transfer, Opts),
+        ?assertEqual({ok, 10}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        %% The cache still says 0 until it is told.
+        ?assertEqual({ok, 0}, Hold(R3)),
+        %% A value read before the top-up and written after it is ignored.
+        Stale = deferred_counter(balance_generation),
+        deferred_forget_balances(),
+        ets:insert(deferred_table(), {{balance, Route, Payer}, {0, Stale}}),
+        ?assertEqual({ok, 10}, Hold(R4))
+    end}.
+
+%% Two settles at once push each batch once.
+deferred_overlapping_settles_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W } = deferred_test_node(1000, 10),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        lists:foreach(
+            fun(N) ->
+                Req = deferred_request(W, N),
+                {ok, 10} = Hold(Req),
+                {ok, _} = Charge(Req, 5)
+            end,
+            lists:seq(1, 6)
+        ),
+        Self = self(),
+        Route = normalize_route(Ledger),
+        ets:delete(deferred_table(), {last_settle, Route}),
+        Auth = #{ <<"settle-authority">> => settle_authority(Opts) },
+        [spawn(fun() -> Self ! {settled, settle(#{}, Auth, Opts)} end) || _ <- [1, 2, 3]],
+        Results = [receive {settled, {ok, R}} -> R after 60000 -> timeout end || _ <- [1, 2, 3]],
+        Pushed = lists:sum([maps:get(<<"pushed">>, R, 0) || R <- Results]),
+        ?assertEqual(1, Pushed),
+        ?assertEqual(2, length([R || #{ <<"status">> := S } = R <- Results,
+            S =:= <<"busy">> orelse S =:= <<"too-soon">>])),
+        ?assertMatch(#{ <<"pushed">> := 0 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 970}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual({ok, 30}, read_p4_ledger_balance_at(Ledger, Host, Opts))
+    end}.
+
+%% Without the option, charges settle on the ledger as in 1.12 and settle/3
+%% is off.
+deferred_option_unset_keeps_synchronous_charges_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W } = p4_ledger_node(100, 10, #{}),
+        Route = normalize_route(Ledger),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        Req = deferred_request(W, 1),
+        ?assertEqual({ok, 10}, Hold(Req)),
+        {ok, Charged} = Charge(Req, 10),
+        ?assertNotEqual(<<"accrued">>, maps:get(<<"status">>, Charged, undefined)),
+        ?assertEqual({ok, 90}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertMatch({error, #{ <<"status">> := 404 }}, settle(#{}, #{}, Opts)),
+        ?assertEqual(
+            [],
+            case ets:whereis(?DEFERRED_TABLE) of
+                undefined -> [];
+                _ -> ets:select(?DEFERRED_TABLE, [{{{'_', Route, '_'}, '_'}, [], ['$_']},
+                        {{{'_', Route, '_', '_'}, '_'}, [], ['$_']}])
+            end
+        )
+    end}.
+
+%% Only the node may settle, and at most once per half interval.
+deferred_settle_authority_and_spacing_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, route := Route } = deferred_test_node(100, 10),
+        ?assertMatch({error, #{ <<"status">> := 403 }}, settle(#{}, #{}, Opts)),
+        Stranger = hb_message:commit(#{ <<"ao-payment">> => <<"settle">> },
+            #{ <<"priv-wallet">> => ar_wallet:new() }),
+        ?assertMatch({error, #{ <<"status">> := 403 }},
+            settle(#{}, #{ <<"settle-authority">> => Stranger }, Opts)),
+        ?assertMatch(#{ <<"status">> := <<"settled">> }, deferred_settle(Opts)),
+        Auth = #{ <<"settle-authority">> => settle_authority(Opts) },
+        ?assertMatch({ok, #{ <<"status">> := <<"too-soon">> }}, settle(#{}, Auth, Opts)),
+        %% Half an interval later it runs again.
+        ets:insert(deferred_table(), {{last_settle, Route}, now_ms() - 1800001}),
+        ?assertMatch({ok, #{ <<"status">> := <<"settled">> }}, settle(#{}, Auth, Opts))
+    end}.
+
+%% The ledger takes the push but does not apply the charge: the batch is kept
+%% (refused), its credit stays held, it is not pushed again, and the payer's
+%% newer charges accrue without a new batch.
+deferred_unconfirmed_batch_is_kept_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W, route := Route } = deferred_test_node(100, 10),
+        {ok, LedgerID} = configured_payment_ledger(configured_ledger_path(Opts), Opts),
+        %% A charge the ledger refuses: not signed by its admin.
+        Bad = hb_message:commit(
+            #{ <<"target">> => LedgerID, <<"path">> => <<"charge">>,
+                <<"account">> => Payer, <<"recipient">> => Host,
+                <<"quantity">> => 30, <<"batch">> => 1 },
+            #{ <<"priv-wallet">> => ar_wallet:new() }
+        ),
+        Batch = #{ <<"batch">> => 1, <<"account">> => Payer, <<"recipient">> => Host,
+            <<"quantity">> => 30, <<"message">> => Bad },
+        ok = deferred_outbox_write(Route, #{ <<"seq">> => 1, <<"batches">> => [Batch] }, Opts),
+        deferred_add({inflight, Route, Payer}, 30),
+        R1 = deferred_settle(Opts),
+        ?assertMatch(#{ <<"pushed">> := 0, <<"kept">> := 1 }, R1),
+        ?assertEqual({ok, 100}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        {ok, #{ <<"batches">> := [Kept] }} = deferred_outbox_read(Route, Opts),
+        ?assertEqual(<<"refused">>, maps:get(<<"status">>, Kept)),
+        %% Credit stays held: 100 - 30 in flight.
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        Req = deferred_request(W, 1),
+        ?assertEqual({ok, 10}, Hold(Req)),
+        ?assertEqual(
+            {ok, 60},
+            balance(#{}, #{ <<"request">> => #{ <<"target">> => Payer } }, Opts)
+        ),
+        {ok, _} = Charge(Req, 10),
+        SlotBefore = ledger_current_slot(Ledger, Opts),
+        R2 = deferred_settle(Opts),
+        ?assertMatch(#{ <<"new-batches">> := 0, <<"pushed">> := 0, <<"refused">> := 1 }, R2),
+        ?assertEqual(SlotBefore, ledger_current_slot(Ledger, Opts)),
+        ?assertEqual(10, deferred_counter({pending_total, Route, Payer}))
+    end}.
+
+%% A failed outbox write loses no charge and moves nothing in flight.
+deferred_failed_outbox_write_keeps_charges_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, ledger := Ledger, host := Host, payer := Payer,
+            payer_wallet := W, route := Route } = deferred_test_node(100, 10),
+        Hold = deferred_hold_fun(Payer, Opts),
+        Charge = deferred_charge_fun(Payer, Host, Opts),
+        Req = deferred_request(W, 1),
+        {ok, 10} = Hold(Req),
+        {ok, _} = Charge(Req, 10),
+        put(ao_payment_outbox_write_fault, true),
+        ets:delete(deferred_table(), {last_settle, Route}),
+        Failed = settle(#{}, #{ <<"settle-authority">> => settle_authority(Opts) }, Opts),
+        erase(ao_payment_outbox_write_fault),
+        ?assertMatch({error, #{ <<"status">> := 500 }}, Failed),
+        ?assertEqual(10, deferred_counter({pending_total, Route, Payer})),
+        ?assertEqual(0, deferred_counter({inflight, Route, Payer})),
+        ?assertMatch(#{ <<"pushed-quantity">> := 10 }, deferred_settle(Opts)),
+        ?assertEqual({ok, 90}, read_p4_ledger_balance_at(Ledger, Payer, Opts)),
+        ?assertEqual(0, deferred_counter({inflight, Route, Payer}))
+    end}.
+
+%% Boot reloads stored batches as unsettled; the on.start hook boots once the
+%% server serves; an admission re-registers a cron that has gone quiet.
+deferred_boot_and_watchdog_test_() ->
+    {timeout, 90, fun() ->
+        #{ opts := Opts, host := Host, payer := Payer, payer_wallet := W,
+            route := Route, ledger := Ledger } = deferred_test_node_unbooted(100, 10),
+        B0 = #{ <<"batch">> => 1, <<"account">> => Payer, <<"recipient">> => Host,
+            <<"quantity">> => 25 },
+        ok = deferred_outbox_write(Route,
+            #{ <<"seq">> => 1, <<"batches">> => [B0#{ <<"message">> => batch_message(B0, Opts) }] },
+            Opts),
+        ok = deferred_boot(Ledger, Opts, false),
+        ?assertEqual(25, deferred_counter({inflight, Route, Payer})),
+        ok = deferred_boot(Ledger, Opts, false),
+        ?assertEqual(25, deferred_counter({inflight, Route, Payer})),
+        ?assertEqual(
+            {ok, 75},
+            balance(#{}, #{ <<"request">> => #{ <<"target">> => Payer } }, Opts)
+        ),
+        %% Watchdog: no settle and no registration for over 3 intervals.
+        Old = now_ms() - 3 * 3600000 - 1000,
+        ets:insert(deferred_table(), {{last_settle, Route}, Old}),
+        ets:insert(deferred_table(), {{cron_registered, Route}, Old}),
+        {ok, 10} = (deferred_hold_fun(Payer, Opts))(deferred_request(W, 1)),
+        ?assert(deferred_time({cron_registered, Route}) > Old + 1000),
+        %% The on.start hook on a second node boots it once it serves.
+        #{ opts := Opts2, route := Route2 } = deferred_test_node_unbooted(100, 10),
+        ?assertMatch({ok, #{ <<"body">> := _ }}, start(#{}, #{ <<"body">> => Opts2 }, Opts2)),
+        Booted = fun Wait(0) -> false;
+                     Wait(N) ->
+                        case ets:member(deferred_table(), {booted, Route2}) of
+                            true -> true;
+                            false -> timer:sleep(100), Wait(N - 1)
+                        end
+                 end,
+        ?assert(Booted(100)),
+        ?assert(deferred_time({cron_registered, Route2}) > 0)
+    end}.
+
 -endif.
