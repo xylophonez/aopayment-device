@@ -3218,16 +3218,18 @@ device_name() -> <<"ao-payment@1.13">>.
 settle_authority(NodeMsg) ->
     hb_message:commit(#{ <<"ao-payment">> => <<"settle">> }, wallet_opts(NodeMsg)).
 
+%% An operator may also settle with a request it signs (as for withdraw).
 settle_authorized(Req, NodeMsg) ->
+    NodeAddress = normalize_target(maps:get(operator, wallet_opts(NodeMsg))),
+    Allowed = lists:usort([NodeAddress | withdraw_authorized_signers(#{}, NodeMsg)]),
+    SignedBy = fun(Msg) ->
+        [S || S <- verified_message_signers(Msg, NodeMsg), lists:member(S, Allowed)] =/= []
+    end,
     case direct_get(<<"settle-authority">>, Req) of
         Token when is_map(Token) ->
-            NodeAddress = normalize_target(maps:get(operator, wallet_opts(NodeMsg))),
-            Allowed = lists:usort([NodeAddress | withdraw_authorized_signers(#{}, NodeMsg)]),
-            direct_get(<<"ao-payment">>, Token) =:= <<"settle">> andalso
-                [S || S <- verified_message_signers(Token, NodeMsg),
-                    lists:member(S, Allowed)] =/= [];
+            direct_get(<<"ao-payment">>, Token) =:= <<"settle">> andalso SignedBy(Token);
         _ ->
-            false
+            has_commitments(Req) andalso SignedBy(Req)
     end.
 
 deferred_outbox_path(Route) -> state_path(<<"settlement-outbox">>, Route).
@@ -7066,6 +7068,13 @@ deferred_settle_authority_and_spacing_test_() ->
             #{ <<"priv-wallet">> => ar_wallet:new() }),
         ?assertMatch({error, #{ <<"status">> := 403 }},
             settle(#{}, #{ <<"settle-authority">> => Stranger }, Opts)),
+        ?assertMatch({error, #{ <<"status">> := 403 }},
+            settle(#{}, hb_message:commit(#{ <<"path">> => <<"settle">> },
+                #{ <<"priv-wallet">> => ar_wallet:new() }), Opts)),
+        %% The operator may settle with a request it signs.
+        ?assertMatch({ok, #{ <<"status">> := <<"settled">> }},
+            settle(#{}, hb_message:commit(#{ <<"path">> => <<"settle">> }, Opts), Opts)),
+        ets:delete(deferred_table(), {last_settle, Route}),
         ?assertMatch(#{ <<"status">> := <<"settled">> }, deferred_settle(Opts)),
         Auth = #{ <<"settle-authority">> => settle_authority(Opts) },
         ?assertMatch({ok, #{ <<"status">> := <<"too-soon">> }}, settle(#{}, Auth, Opts)),
