@@ -2969,48 +2969,87 @@ deferred_balance(Base, LedgerPath, Account, Req, NodeMsg) ->
             Error
     end.
 
+%% A hold is taken only when the full reservation fits: below it P4 refuses
+%% the admission, and a hold for a refused request would only block credit.
+%% A hold records its owner (the request's handler process), so a hold whose
+%% request never reached a charge is released when that process is gone.
 deferred_hold(Base, Route, Account, Key, Spendable, Available, NodeMsg) ->
     T = deferred_table(),
     HoldKey = {hold, Route, Account, Key},
     case ets:lookup(T, HoldKey) of
-        [{_, {Amount, _Expires}}] ->
+        [{_, {Amount, _Expires, _Owner}}] ->
             {ok, Amount};
         [] ->
             case reservation_amount(Base, NodeMsg) of
                 0 ->
                     {ok, Available};
+                Cap when Available < Cap ->
+                    %% Holds of requests that ended unpriced (no charge) are
+                    %% released here before refusing, not only at settle.
+                    case deferred_prune_dead_holds(Route, Account) of
+                        0 ->
+                            {ok, Available};
+                        _Released ->
+                            Held = deferred_counter({held, Route, Account}),
+                            deferred_hold(
+                                Base, Route, Account, Key, Spendable,
+                                erlang:max(0, Spendable - Held), NodeMsg
+                            )
+                    end;
                 Cap ->
-                    Amount = erlang:min(Available, Cap),
-                    case Amount > 0 of
-                        false ->
-                            {ok, 0};
+                    Held = deferred_add({held, Route, Account}, Cap),
+                    case Spendable - Held >= 0 of
                         true ->
-                            Held = deferred_add({held, Route, Account}, Amount),
-                            case Spendable - Held >= 0 of
+                            Expires = now_ms() + reservation_ttl_ms(NodeMsg),
+                            case ets:insert_new(T, {HoldKey, {Cap, Expires, self()}}) of
                                 true ->
-                                    Expires = now_ms() + reservation_ttl_ms(NodeMsg),
-                                    case ets:insert_new(T, {HoldKey, {Amount, Expires}}) of
-                                        true ->
-                                            {ok, Amount};
-                                        false ->
-                                            deferred_add({held, Route, Account}, -Amount),
-                                            [{_, {Existing, _}}] = ets:lookup(T, HoldKey),
-                                            {ok, Existing}
-                                    end;
+                                    deferred_release_own_hold(Route, Account),
+                                    put({?DEFERRED_TABLE, hold, Route, Account}, Key),
+                                    {ok, Cap};
                                 false ->
-                                    %% Another admission took the credit first.
-                                    deferred_add({held, Route, Account}, -Amount),
-                                    {ok, erlang:max(0, Spendable - (Held - Amount))}
-                            end
+                                    deferred_add({held, Route, Account}, -Cap),
+                                    [{_, {Existing, _, _}}] = ets:lookup(T, HoldKey),
+                                    {ok, Existing}
+                            end;
+                        false ->
+                            %% Another admission took the credit first.
+                            deferred_add({held, Route, Account}, -Cap),
+                            {ok, erlang:max(0, Spendable - (Held - Cap))}
                     end
             end
+    end.
+
+deferred_prune_dead_holds(Route, Account) ->
+    T = deferred_table(),
+    Now = now_ms(),
+    lists:foldl(
+        fun({K, {Amount, Expires, Owner}}, Acc) ->
+                case Expires < Now orelse not is_process_alive(Owner) of
+                    true ->
+                        case ets:take(T, K) of
+                            [_] -> deferred_add({held, Route, Account}, -Amount), Acc + Amount;
+                            [] -> Acc
+                        end;
+                    false -> Acc
+                end;
+           (_, Acc) -> Acc
+        end,
+        0,
+        ets:match_object(T, {{hold, Route, Account, '_'}, '_'})
+    ).
+
+%% Release the hold this process took for its previous request, if any.
+deferred_release_own_hold(Route, Account) ->
+    case erase({?DEFERRED_TABLE, hold, Route, Account}) of
+        undefined -> ok;
+        Key -> deferred_release_hold(Route, Account, Key)
     end.
 
 deferred_release_hold(_Route, _Account, undefined) ->
     ok;
 deferred_release_hold(Route, Account, Key) ->
     case ets:take(deferred_table(), {hold, Route, Account, Key}) of
-        [{_, {Amount, _}}] -> deferred_add({held, Route, Account}, -Amount), ok;
+        [{_, {Amount, _, _}}] -> deferred_add({held, Route, Account}, -Amount), ok;
         [] -> ok
     end.
 
@@ -3058,6 +3097,7 @@ deferred_charge(LedgerPath, Account, Recipient, Quantity, Req, NodeMsg) ->
             deferred_add({pending, Route, Account, Recipient}, Quantity),
             deferred_add({pending_total, Route, Account}, Quantity),
             deferred_release_hold(Route, Account, Key),
+            deferred_release_own_hold(Route, Account),
             ets:insert(T, {{active, Route, Account}, now_ms()}),
             {ok, #{
                 <<"status">> => <<"accrued">>,
@@ -3307,10 +3347,14 @@ settle_expire(Route) ->
     T = deferred_table(),
     Now = now_ms(),
     lists:foreach(
-        fun({{hold, _, Account, _} = K, {Amount, Expires}}) when Expires < Now ->
-                case ets:take(T, K) of
-                    [_] -> deferred_add({held, Route, Account}, -Amount);
-                    [] -> ok
+        fun({{hold, _, Account, _} = K, {Amount, Expires, Owner}}) ->
+                case Expires < Now orelse not is_process_alive(Owner) of
+                    true ->
+                        case ets:take(T, K) of
+                            [_] -> deferred_add({held, Route, Account}, -Amount);
+                            [] -> ok
+                        end;
+                    false -> ok
                 end;
            (_) -> ok
         end,
